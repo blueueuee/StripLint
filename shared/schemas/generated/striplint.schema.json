@@ -1,0 +1,3176 @@
+{
+  "$defs": {
+    "AnchorSite": {
+      "description": "Approved placement anchor for a movable or restricted template.",
+      "properties": {
+        "allowed_template_ids": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Allowed Template Ids",
+          "type": "array"
+        },
+        "anchor_id": {
+          "minLength": 1,
+          "title": "Anchor Id",
+          "type": "string"
+        },
+        "cell_id": {
+          "minLength": 1,
+          "title": "Cell Id",
+          "type": "string"
+        },
+        "layer": {
+          "$ref": "#/$defs/LayerType"
+        },
+        "polygon": {
+          "$ref": "#/$defs/Polygon2D"
+        }
+      },
+      "required": [
+        "anchor_id",
+        "cell_id",
+        "layer",
+        "polygon"
+      ],
+      "title": "AnchorSite",
+      "type": "object"
+    },
+    "AuditPlan": {
+      "description": "Frozen evaluation specification shared by baseline audit and candidate comparison (Report p. 5).",
+      "properties": {
+        "baseline_floors": {
+          "$ref": "#/$defs/BaselineFloors"
+        },
+        "event_ids": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Event Ids",
+          "type": "array"
+        },
+        "event_weights": {
+          "additionalProperties": {
+            "type": "number"
+          },
+          "title": "Event Weights",
+          "type": "object"
+        },
+        "execution_mode": {
+          "$ref": "#/$defs/ExecutionMode",
+          "default": "auto"
+        },
+        "joint_scenarios": {
+          "items": {
+            "$ref": "#/$defs/JointScenario"
+          },
+          "title": "Joint Scenarios",
+          "type": "array"
+        },
+        "limits": {
+          "$ref": "#/$defs/WorkloadLimits"
+        },
+        "objective_mode": {
+          "$ref": "#/$defs/ObjectiveMode",
+          "default": "stable_joint"
+        },
+        "plan_id": {
+          "minLength": 1,
+          "title": "Plan Id",
+          "type": "string"
+        },
+        "plan_version": {
+          "default": "1.0.0",
+          "title": "Plan Version",
+          "type": "string"
+        },
+        "populations": {
+          "items": {
+            "$ref": "#/$defs/PopulationProfile"
+          },
+          "title": "Populations",
+          "type": "array"
+        },
+        "required_fields": {
+          "items": {
+            "$ref": "#/$defs/FieldType"
+          },
+          "minItems": 1,
+          "title": "Required Fields",
+          "type": "array"
+        },
+        "sampling_seed": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Sampling Seed"
+        },
+        "sampling_size": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Sampling Size"
+        },
+        "target_joint_fraction": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0.0,
+              "maximum": 1.0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Target Joint Fraction"
+        },
+        "target_outgoing_fraction": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0.0,
+              "maximum": 1.0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Target Outgoing Fraction"
+        },
+        "trace_ids": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Trace Ids",
+          "type": "array"
+        }
+      },
+      "required": [
+        "plan_id"
+      ],
+      "title": "AuditPlan",
+      "type": "object"
+    },
+    "AuditRequest": {
+      "description": "POST /audit request payload (Report p. 23).",
+      "properties": {
+        "geometry": {
+          "$ref": "#/$defs/StripGeometry"
+        },
+        "instances": {
+          "items": {
+            "$ref": "#/$defs/Instance"
+          },
+          "title": "Instances",
+          "type": "array"
+        },
+        "plan": {
+          "$ref": "#/$defs/AuditPlan"
+        },
+        "preliminary_draft": {
+          "default": false,
+          "title": "Preliminary Draft",
+          "type": "boolean"
+        },
+        "process_profile": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProcessProfile"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "revision": {
+          "$ref": "#/$defs/SourceRevision"
+        }
+      },
+      "required": [
+        "revision",
+        "geometry",
+        "plan"
+      ],
+      "title": "AuditRequest",
+      "type": "object"
+    },
+    "AuditResponse": {
+      "description": "POST /audit response wrapping the verified ResultBundle.",
+      "properties": {
+        "bundle": {
+          "$ref": "#/$defs/ResultBundle"
+        },
+        "event_manifest_digest": {
+          "title": "Event Manifest Digest",
+          "type": "string"
+        },
+        "preliminary_draft": {
+          "default": false,
+          "title": "Preliminary Draft",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "bundle",
+        "event_manifest_digest"
+      ],
+      "title": "AuditResponse",
+      "type": "object"
+    },
+    "BaselineFloors": {
+      "description": "Protected group floors enforced before optimization (Report p. 17).",
+      "properties": {
+        "pin_prior_successes": {
+          "default": false,
+          "title": "Pin Prior Successes",
+          "type": "boolean"
+        },
+        "pinned_event_ids": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Pinned Event Ids",
+          "type": "array"
+        },
+        "protect_batch_and_expiry": {
+          "default": true,
+          "title": "Protect Batch And Expiry",
+          "type": "boolean"
+        },
+        "protect_joint": {
+          "default": true,
+          "title": "Protect Joint",
+          "type": "boolean"
+        },
+        "protect_outgoing_overall": {
+          "default": true,
+          "title": "Protect Outgoing Overall",
+          "type": "boolean"
+        },
+        "protect_pairs": {
+          "default": true,
+          "title": "Protect Pairs",
+          "type": "boolean"
+        },
+        "protect_singletons": {
+          "default": true,
+          "title": "Protect Singletons",
+          "type": "boolean"
+        }
+      },
+      "title": "BaselineFloors",
+      "type": "object"
+    },
+    "Box2D": {
+      "description": "Gemini normalized bounding box [y0, x0, y1, x1] in [0, 1000] (Report p. 6).",
+      "properties": {
+        "x0": {
+          "title": "X0",
+          "type": "number"
+        },
+        "x1": {
+          "title": "X1",
+          "type": "number"
+        },
+        "y0": {
+          "title": "Y0",
+          "type": "number"
+        },
+        "y1": {
+          "title": "Y1",
+          "type": "number"
+        }
+      },
+      "required": [
+        "y0",
+        "x0",
+        "y1",
+        "x1"
+      ],
+      "title": "Box2D",
+      "type": "object"
+    },
+    "BudgetFrontierPoint": {
+      "description": "One nondominated point on the extra-copy / extra-area budget frontier.",
+      "properties": {
+        "achieved_joint_fraction": {
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Achieved Joint Fraction",
+          "type": "number"
+        },
+        "achieved_outgoing_fraction": {
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Achieved Outgoing Fraction",
+          "type": "number"
+        },
+        "delta": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DesignDelta"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "extra_area_mm2": {
+          "minimum": 0.0,
+          "title": "Extra Area Mm2",
+          "type": "number"
+        },
+        "extra_copies": {
+          "minimum": 0,
+          "title": "Extra Copies",
+          "type": "integer"
+        },
+        "selected_cells": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Selected Cells",
+          "type": "array"
+        },
+        "solver_status": {
+          "$ref": "#/$defs/SolverProofStatus"
+        }
+      },
+      "required": [
+        "extra_copies",
+        "extra_area_mm2",
+        "achieved_joint_fraction",
+        "achieved_outgoing_fraction",
+        "solver_status"
+      ],
+      "title": "BudgetFrontierPoint",
+      "type": "object"
+    },
+    "BudgetRequest": {
+      "description": "POST /budget inverse optimization request payload (Report pp. 15, 23).",
+      "properties": {
+        "allow_relocation": {
+          "default": true,
+          "title": "Allow Relocation",
+          "type": "boolean"
+        },
+        "audit_digest": {
+          "minLength": 8,
+          "title": "Audit Digest",
+          "type": "string"
+        },
+        "geometry": {
+          "$ref": "#/$defs/StripGeometry"
+        },
+        "instances": {
+          "items": {
+            "$ref": "#/$defs/Instance"
+          },
+          "title": "Instances",
+          "type": "array"
+        },
+        "max_extra_copies": {
+          "default": 10,
+          "minimum": 0,
+          "title": "Max Extra Copies",
+          "type": "integer"
+        },
+        "plan": {
+          "$ref": "#/$defs/AuditPlan"
+        },
+        "process_profile": {
+          "$ref": "#/$defs/ProcessProfile"
+        },
+        "revision": {
+          "$ref": "#/$defs/SourceRevision"
+        },
+        "target_joint_fraction": {
+          "exclusiveMinimum": 0.0,
+          "maximum": 1.0,
+          "title": "Target Joint Fraction",
+          "type": "number"
+        }
+      },
+      "required": [
+        "revision",
+        "geometry",
+        "process_profile",
+        "plan",
+        "audit_digest",
+        "target_joint_fraction"
+      ],
+      "title": "BudgetRequest",
+      "type": "object"
+    },
+    "BudgetResponse": {
+      "description": "POST /budget response payload.",
+      "properties": {
+        "assumptions": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Assumptions",
+          "type": "array"
+        },
+        "diagnostic_message": {
+          "title": "Diagnostic Message",
+          "type": "string"
+        },
+        "frontier": {
+          "items": {
+            "$ref": "#/$defs/BudgetFrontierPoint"
+          },
+          "title": "Frontier",
+          "type": "array"
+        },
+        "scarcity_bound": {
+          "$ref": "#/$defs/ScarcityBound"
+        }
+      },
+      "required": [
+        "scarcity_bound",
+        "diagnostic_message"
+      ],
+      "title": "BudgetResponse",
+      "type": "object"
+    },
+    "CellGeometry": {
+      "description": "One blister pocket cell owning its pocket keep-out and inter-pocket foil.",
+      "properties": {
+        "cell_id": {
+          "minLength": 1,
+          "title": "Cell Id",
+          "type": "string"
+        },
+        "col": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Col"
+        },
+        "label": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Label"
+        },
+        "pocket_keep_out": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Polygon2D"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "polygon": {
+          "$ref": "#/$defs/Polygon2D"
+        },
+        "row": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Row"
+        }
+      },
+      "required": [
+        "cell_id",
+        "polygon"
+      ],
+      "title": "CellGeometry",
+      "type": "object"
+    },
+    "ComponentOutcome": {
+      "description": "Evaluated outcome for one resulting piece (intact, outgoing, or stock).",
+      "properties": {
+        "cell_ids": {
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Cell Ids",
+          "type": "array"
+        },
+        "component_id": {
+          "minLength": 1,
+          "title": "Component Id",
+          "type": "string"
+        },
+        "field_outcomes": {
+          "items": {
+            "$ref": "#/$defs/FieldOutcome"
+          },
+          "minItems": 1,
+          "title": "Field Outcomes",
+          "type": "array"
+        },
+        "role": {
+          "$ref": "#/$defs/ComponentRole"
+        },
+        "status": {
+          "$ref": "#/$defs/ComponentStatus"
+        }
+      },
+      "required": [
+        "component_id",
+        "role",
+        "cell_ids",
+        "field_outcomes",
+        "status"
+      ],
+      "title": "ComponentOutcome",
+      "type": "object"
+    },
+    "ComponentRole": {
+      "description": "Role of a blister-strip piece after a separation event.",
+      "enum": [
+        "intact",
+        "outgoing",
+        "stock"
+      ],
+      "title": "ComponentRole",
+      "type": "string"
+    },
+    "ComponentStatus": {
+      "description": "Aggregate piece status derived strictly from its field outcomes (Report p. 7).",
+      "enum": [
+        "COMPLETE",
+        "FAILED_MISSING",
+        "UNRESOLVED_UNKNOWN"
+      ],
+      "title": "ComponentStatus",
+      "type": "string"
+    },
+    "DesignDelta": {
+      "description": "Exact comparison between baseline and candidate design (Report p. 26).",
+      "properties": {
+        "accepted_under_floors": {
+          "default": true,
+          "title": "Accepted Under Floors",
+          "type": "boolean"
+        },
+        "baseline_id": {
+          "minLength": 1,
+          "title": "Baseline Id",
+          "type": "string"
+        },
+        "candidate_id": {
+          "minLength": 1,
+          "title": "Candidate Id",
+          "type": "string"
+        },
+        "extra_area_by_layer_mm2": {
+          "additionalProperties": {
+            "type": "number"
+          },
+          "title": "Extra Area By Layer Mm2",
+          "type": "object"
+        },
+        "extra_copies_by_field": {
+          "additionalProperties": {
+            "type": "integer"
+          },
+          "title": "Extra Copies By Field",
+          "type": "object"
+        },
+        "joint_gained_ids": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Joint Gained Ids",
+          "type": "array"
+        },
+        "joint_lost_ids": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Joint Lost Ids",
+          "type": "array"
+        },
+        "outgoing_gained_ids": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Outgoing Gained Ids",
+          "type": "array"
+        },
+        "outgoing_lost_ids": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Outgoing Lost Ids",
+          "type": "array"
+        },
+        "rejection_reasons": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Rejection Reasons",
+          "type": "array"
+        }
+      },
+      "required": [
+        "candidate_id",
+        "baseline_id"
+      ],
+      "title": "DesignDelta",
+      "type": "object"
+    },
+    "DesignSnapshot": {
+      "description": "Self-contained bundle of a StripLint design used in fixtures and API payloads.",
+      "properties": {
+        "design_label": {
+          "minLength": 1,
+          "title": "Design Label",
+          "type": "string"
+        },
+        "geometry": {
+          "$ref": "#/$defs/StripGeometry"
+        },
+        "instances": {
+          "items": {
+            "$ref": "#/$defs/Instance"
+          },
+          "title": "Instances",
+          "type": "array"
+        },
+        "process_profile": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProcessProfile"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "revision": {
+          "$ref": "#/$defs/SourceRevision"
+        }
+      },
+      "required": [
+        "design_label",
+        "revision",
+        "geometry"
+      ],
+      "title": "DesignSnapshot",
+      "type": "object"
+    },
+    "EventOutcome": {
+      "description": "Directed separation event result under one scenario.",
+      "properties": {
+        "event_id": {
+          "minLength": 1,
+          "title": "Event Id",
+          "type": "string"
+        },
+        "incomplete_stock_units": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Incomplete Stock Units",
+          "type": "integer"
+        },
+        "joint_passes": {
+          "title": "Joint Passes",
+          "type": "boolean"
+        },
+        "outgoing": {
+          "$ref": "#/$defs/ComponentOutcome"
+        },
+        "outgoing_cells": {
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Outgoing Cells",
+          "type": "array"
+        },
+        "outgoing_passes": {
+          "title": "Outgoing Passes",
+          "type": "boolean"
+        },
+        "scenario_id": {
+          "minLength": 1,
+          "title": "Scenario Id",
+          "type": "string"
+        },
+        "stock_components": {
+          "items": {
+            "$ref": "#/$defs/ComponentOutcome"
+          },
+          "title": "Stock Components",
+          "type": "array"
+        },
+        "stock_passes": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Stock Passes"
+        }
+      },
+      "required": [
+        "event_id",
+        "scenario_id",
+        "outgoing_cells",
+        "outgoing",
+        "outgoing_passes",
+        "joint_passes"
+      ],
+      "title": "EventOutcome",
+      "type": "object"
+    },
+    "EvidenceLevel": {
+      "description": "Permitted decision scope tied to input calibration and confirmation (Report p. 30).",
+      "enum": [
+        "photo_audit",
+        "design_simulation",
+        "engineering_evaluation"
+      ],
+      "title": "EvidenceLevel",
+      "type": "string"
+    },
+    "ExecutionMode": {
+      "description": "Grid-agnostic workload routing strategy (Report p. 29 & AGENTS.md Rule #7).",
+      "enum": [
+        "auto",
+        "exhaustive",
+        "streamed",
+        "rectangular",
+        "sampled"
+      ],
+      "title": "ExecutionMode",
+      "type": "string"
+    },
+    "ExportRestrictions": {
+      "description": "Mandatory evidence and safety boundary attached to every ResultBundle (Report pp. 3, 30).",
+      "properties": {
+        "disclaimer": {
+          "default": "Engineering audit and decision-support output only. Does not establish regulatory approval, clinical advice, manufacturing readiness, or pack release authorization.",
+          "title": "Disclaimer",
+          "type": "string"
+        },
+        "non_regulatory_audit_only": {
+          "const": true,
+          "default": true,
+          "title": "Non Regulatory Audit Only",
+          "type": "boolean"
+        },
+        "permits_clinical_advice": {
+          "const": false,
+          "default": false,
+          "title": "Permits Clinical Advice",
+          "type": "boolean"
+        },
+        "permits_pack_release": {
+          "const": false,
+          "default": false,
+          "title": "Permits Pack Release",
+          "type": "boolean"
+        },
+        "withheld_operations": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Withheld Operations",
+          "type": "array"
+        }
+      },
+      "title": "ExportRestrictions",
+      "type": "object"
+    },
+    "ExtractRequest": {
+      "description": "POST /extract request payload (Report p. 23).",
+      "properties": {
+        "allow_fallback_neon": {
+          "default": true,
+          "title": "Allow Fallback Neon",
+          "type": "boolean"
+        },
+        "design_id": {
+          "minLength": 1,
+          "title": "Design Id",
+          "type": "string"
+        },
+        "image_base64": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Image Base64"
+        },
+        "mime_type": {
+          "default": "image/png",
+          "enum": [
+            "image/jpeg",
+            "image/png"
+          ],
+          "title": "Mime Type",
+          "type": "string"
+        },
+        "product_id": {
+          "minLength": 1,
+          "title": "Product Id",
+          "type": "string"
+        },
+        "source_authorized": {
+          "default": false,
+          "title": "Source Authorized",
+          "type": "boolean"
+        },
+        "source_permission": {
+          "default": "unverified",
+          "title": "Source Permission",
+          "type": "string"
+        },
+        "view_id": {
+          "default": "foil-1",
+          "title": "View Id",
+          "type": "string"
+        },
+        "view_transform": {
+          "$ref": "#/$defs/Transform2D"
+        }
+      },
+      "required": [
+        "design_id",
+        "product_id"
+      ],
+      "title": "ExtractRequest",
+      "type": "object"
+    },
+    "ExtractResponse": {
+      "description": "POST /extract response with draft instances and model provenance.",
+      "properties": {
+        "fallback_triggered": {
+          "default": false,
+          "title": "Fallback Triggered",
+          "type": "boolean"
+        },
+        "instances": {
+          "items": {
+            "$ref": "#/$defs/Instance"
+          },
+          "title": "Instances",
+          "type": "array"
+        },
+        "manual_review_required": {
+          "default": false,
+          "title": "Manual Review Required",
+          "type": "boolean"
+        },
+        "model_used": {
+          "title": "Model Used",
+          "type": "string"
+        },
+        "revision": {
+          "$ref": "#/$defs/SourceRevision"
+        },
+        "unresolved_issues": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Unresolved Issues",
+          "type": "array"
+        }
+      },
+      "required": [
+        "revision",
+        "model_used"
+      ],
+      "title": "ExtractResponse",
+      "type": "object"
+    },
+    "FieldOutcome": {
+      "description": "Three-state outcome for a single required field on one component (Report p. 7).",
+      "properties": {
+        "field": {
+          "$ref": "#/$defs/FieldType"
+        },
+        "missing_reason": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MissingReason"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "note": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Note"
+        },
+        "retained_instance_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Retained Instance Id"
+        },
+        "state": {
+          "$ref": "#/$defs/FieldOutcomeState"
+        }
+      },
+      "required": [
+        "field",
+        "state"
+      ],
+      "title": "FieldOutcome",
+      "type": "object"
+    },
+    "FieldOutcomeState": {
+      "description": "Strict three-state outcome for a field on one component (Report p. 7).",
+      "enum": [
+        "PRESERVED",
+        "MISSING",
+        "UNKNOWN"
+      ],
+      "title": "FieldOutcomeState",
+      "type": "string"
+    },
+    "FieldType": {
+      "description": "Four required human-readable packaging fields (Report p. 3).\n\nGS1 DataMatrix / barcodes are explicitly excluded from text credit.",
+      "enum": [
+        "NAME",
+        "STRENGTH",
+        "BATCH",
+        "EXPIRY"
+      ],
+      "title": "FieldType",
+      "type": "string"
+    },
+    "GridShape": {
+      "description": "Optional regular r x c grid metadata (None for irregular/arbitrary cell graphs).",
+      "properties": {
+        "cols": {
+          "minimum": 1,
+          "title": "Cols",
+          "type": "integer"
+        },
+        "rows": {
+          "minimum": 1,
+          "title": "Rows",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "rows",
+        "cols"
+      ],
+      "title": "GridShape",
+      "type": "object"
+    },
+    "HealthResponse": {
+      "description": "GET /health readiness response (Report p. 23).",
+      "properties": {
+        "ready": {
+          "default": true,
+          "title": "Ready",
+          "type": "boolean"
+        },
+        "status": {
+          "default": "ok",
+          "enum": [
+            "ok",
+            "degraded"
+          ],
+          "title": "Status",
+          "type": "string"
+        },
+        "version": {
+          "default": "0.1.0",
+          "title": "Version",
+          "type": "string"
+        }
+      },
+      "title": "HealthResponse",
+      "type": "object"
+    },
+    "InputDigests": {
+      "description": "Content digests binding a ResultBundle to exact immutable inputs.",
+      "properties": {
+        "geometry_digest": {
+          "minLength": 8,
+          "title": "Geometry Digest",
+          "type": "string"
+        },
+        "plan_digest": {
+          "minLength": 8,
+          "title": "Plan Digest",
+          "type": "string"
+        },
+        "profile_digest": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Profile Digest"
+        },
+        "revision_digest": {
+          "minLength": 8,
+          "title": "Revision Digest",
+          "type": "string"
+        }
+      },
+      "required": [
+        "revision_digest",
+        "geometry_digest",
+        "plan_digest"
+      ],
+      "title": "InputDigests",
+      "type": "object"
+    },
+    "Instance": {
+      "description": "One physical occurrence of a packaging field on the strip (Report pp. 5-7).",
+      "properties": {
+        "approved_value_ref": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Approved Value Ref"
+        },
+        "cell_hint": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cell Hint"
+        },
+        "crop_ref": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Crop Ref"
+        },
+        "instance_id": {
+          "minLength": 1,
+          "title": "Instance Id",
+          "type": "string"
+        },
+        "issue": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Issue"
+        },
+        "layer": {
+          "$ref": "#/$defs/LayerType",
+          "default": "registered_artwork"
+        },
+        "observation_state": {
+          "$ref": "#/$defs/ObservationState",
+          "default": "visible"
+        },
+        "original_raw": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Original Raw"
+        },
+        "permission": {
+          "$ref": "#/$defs/PlacementPermission",
+          "default": "locked"
+        },
+        "polygon": {
+          "$ref": "#/$defs/Polygon2D"
+        },
+        "raw": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Raw"
+        },
+        "raw_box_2d": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Box2D"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Reason"
+        },
+        "review_state": {
+          "$ref": "#/$defs/ReviewState",
+          "default": "unreviewed"
+        },
+        "semantic_group": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Semantic Group"
+        },
+        "type": {
+          "$ref": "#/$defs/FieldType"
+        },
+        "view_id": {
+          "default": "foil-1",
+          "title": "View Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "instance_id",
+        "type",
+        "polygon"
+      ],
+      "title": "Instance",
+      "type": "object"
+    },
+    "JointScenario": {
+      "description": "One coherent print-layer and seam realization held fixed across a sequence (Report p. 9).",
+      "properties": {
+        "artwork_dx": {
+          "default": 0.0,
+          "title": "Artwork Dx",
+          "type": "number"
+        },
+        "artwork_dy": {
+          "default": 0.0,
+          "title": "Artwork Dy",
+          "type": "number"
+        },
+        "coder_dx": {
+          "default": 0.0,
+          "title": "Coder Dx",
+          "type": "number"
+        },
+        "coder_dy": {
+          "default": 0.0,
+          "title": "Coder Dy",
+          "type": "number"
+        },
+        "coder_relative_to_foil": {
+          "default": true,
+          "title": "Coder Relative To Foil",
+          "type": "boolean"
+        },
+        "is_nominal": {
+          "default": false,
+          "title": "Is Nominal",
+          "type": "boolean"
+        },
+        "phase_offset": {
+          "default": 0.0,
+          "title": "Phase Offset",
+          "type": "number"
+        },
+        "scenario_id": {
+          "minLength": 1,
+          "title": "Scenario Id",
+          "type": "string"
+        },
+        "seam_loss_band": {
+          "default": 0.0,
+          "minimum": 0.0,
+          "title": "Seam Loss Band",
+          "type": "number"
+        }
+      },
+      "required": [
+        "scenario_id"
+      ],
+      "title": "JointScenario",
+      "type": "object"
+    },
+    "LayerOffsetSpec": {
+      "description": "Registration motion bounds for a single layer (Report pp. 8-9).",
+      "properties": {
+        "dx_offsets": {
+          "items": {
+            "type": "number"
+          },
+          "title": "Dx Offsets",
+          "type": "array"
+        },
+        "dy_offsets": {
+          "items": {
+            "type": "number"
+          },
+          "title": "Dy Offsets",
+          "type": "array"
+        },
+        "layer": {
+          "$ref": "#/$defs/LayerType"
+        },
+        "relative_to": {
+          "default": "tooling",
+          "enum": [
+            "tooling",
+            "foil"
+          ],
+          "title": "Relative To",
+          "type": "string"
+        },
+        "unit": {
+          "default": "mm",
+          "enum": [
+            "mm",
+            "um"
+          ],
+          "title": "Unit",
+          "type": "string"
+        }
+      },
+      "required": [
+        "layer"
+      ],
+      "title": "LayerOffsetSpec",
+      "type": "object"
+    },
+    "LayerType": {
+      "description": "Physical print layer ownership (Report p. 8).",
+      "enum": [
+        "registered_artwork",
+        "variable_coder",
+        "repeating_foil",
+        "protected_fixture"
+      ],
+      "title": "LayerType",
+      "type": "string"
+    },
+    "MissingReason": {
+      "description": "Required cause when a field outcome is MISSING (Report p. 7).",
+      "enum": [
+        "absent_on_source",
+        "truncated_on_source",
+        "outside",
+        "severed",
+        "within_loss_band"
+      ],
+      "title": "MissingReason",
+      "type": "string"
+    },
+    "ObjectiveMode": {
+      "description": "Optimization primary objective after baseline floor protections (Report p. 17).",
+      "enum": [
+        "stable_joint",
+        "stable_outgoing",
+        "small_quantities",
+        "weakest_size",
+        "worst_scenario",
+        "minimum_budget"
+      ],
+      "title": "ObjectiveMode",
+      "type": "string"
+    },
+    "ObservationState": {
+      "description": "Model or manual observation readability state (Report p. 6).",
+      "enum": [
+        "visible",
+        "unreadable",
+        "partial",
+        "absent"
+      ],
+      "title": "ObservationState",
+      "type": "string"
+    },
+    "OptimizeRequest": {
+      "description": "POST /optimize request payload (Report p. 23).",
+      "properties": {
+        "allow_relocation": {
+          "default": true,
+          "title": "Allow Relocation",
+          "type": "boolean"
+        },
+        "audit_digest": {
+          "minLength": 8,
+          "title": "Audit Digest",
+          "type": "string"
+        },
+        "geometry": {
+          "$ref": "#/$defs/StripGeometry"
+        },
+        "instances": {
+          "items": {
+            "$ref": "#/$defs/Instance"
+          },
+          "title": "Instances",
+          "type": "array"
+        },
+        "objective_override": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ObjectiveMode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "plan": {
+          "$ref": "#/$defs/AuditPlan"
+        },
+        "process_profile": {
+          "$ref": "#/$defs/ProcessProfile"
+        },
+        "revision": {
+          "$ref": "#/$defs/SourceRevision"
+        }
+      },
+      "required": [
+        "revision",
+        "geometry",
+        "process_profile",
+        "plan",
+        "audit_digest"
+      ],
+      "title": "OptimizeRequest",
+      "type": "object"
+    },
+    "OptimizeResponse": {
+      "description": "POST /optimize response payload with verified placements & deltas.",
+      "properties": {
+        "bundle": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ResultBundle"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "delta": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DesignDelta"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "elapsed_s": {
+          "minimum": 0.0,
+          "title": "Elapsed S",
+          "type": "number"
+        },
+        "failure_reason": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Failure Reason"
+        },
+        "independent_check_passed": {
+          "title": "Independent Check Passed",
+          "type": "boolean"
+        },
+        "scarcity_bound": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ScarcityBound"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "selected_instances": {
+          "items": {
+            "$ref": "#/$defs/Instance"
+          },
+          "title": "Selected Instances",
+          "type": "array"
+        },
+        "solver_status": {
+          "$ref": "#/$defs/SolverProofStatus"
+        }
+      },
+      "required": [
+        "solver_status",
+        "elapsed_s",
+        "independent_check_passed"
+      ],
+      "title": "OptimizeResponse",
+      "type": "object"
+    },
+    "PlacementPermission": {
+      "description": "Editability permission for an artwork object (Report p. 8). Defaults to LOCKED.",
+      "enum": [
+        "locked",
+        "restricted",
+        "movable"
+      ],
+      "title": "PlacementPermission",
+      "type": "string"
+    },
+    "Point2D": {
+      "description": "2D point in rectified foil coordinates (origin top-left, +x right, +y down).",
+      "properties": {
+        "x": {
+          "title": "X",
+          "type": "number"
+        },
+        "y": {
+          "title": "Y",
+          "type": "number"
+        }
+      },
+      "required": [
+        "x",
+        "y"
+      ],
+      "title": "Point2D",
+      "type": "object"
+    },
+    "Polygon2D": {
+      "description": "Closed simple polygon represented by >= 3 ordered vertices.",
+      "properties": {
+        "points": {
+          "items": {
+            "$ref": "#/$defs/Point2D"
+          },
+          "minItems": 3,
+          "title": "Points",
+          "type": "array"
+        }
+      },
+      "required": [
+        "points"
+      ],
+      "title": "Polygon2D",
+      "type": "object"
+    },
+    "PopulationProfile": {
+      "description": "Separation event population definition (Report p. 27).",
+      "enum": [
+        "rectangular",
+        "all_connected",
+        "connected_stock",
+        "observed",
+        "custom"
+      ],
+      "title": "PopulationProfile",
+      "type": "string"
+    },
+    "PopulationSummary": {
+      "description": "Summary counts & robustness scores for one separation population.",
+      "properties": {
+        "joint_metrics": {
+          "$ref": "#/$defs/RobustnessMetrics"
+        },
+        "joint_successes": {
+          "minimum": 0,
+          "title": "Joint Successes",
+          "type": "integer"
+        },
+        "outgoing_metrics": {
+          "$ref": "#/$defs/RobustnessMetrics"
+        },
+        "outgoing_successes": {
+          "minimum": 0,
+          "title": "Outgoing Successes",
+          "type": "integer"
+        },
+        "pair_successes": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Pair Successes"
+        },
+        "pair_total": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Pair Total"
+        },
+        "profile": {
+          "$ref": "#/$defs/PopulationProfile"
+        },
+        "sampled": {
+          "default": false,
+          "title": "Sampled",
+          "type": "boolean"
+        },
+        "singleton_successes": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Singleton Successes"
+        },
+        "singleton_total": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Singleton Total"
+        },
+        "total_events": {
+          "minimum": 0,
+          "title": "Total Events",
+          "type": "integer"
+        },
+        "unknown_field_rate": {
+          "default": 0.0,
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Unknown Field Rate",
+          "type": "number"
+        }
+      },
+      "required": [
+        "profile",
+        "total_events",
+        "outgoing_successes",
+        "joint_successes",
+        "outgoing_metrics",
+        "joint_metrics"
+      ],
+      "title": "PopulationSummary",
+      "type": "object"
+    },
+    "ProcessProfile": {
+      "description": "Manufacturing & printing constraints owned by packaging engineers (Report pp. 5, 8).",
+      "properties": {
+        "anchors": {
+          "items": {
+            "$ref": "#/$defs/AnchorSite"
+          },
+          "title": "Anchors",
+          "type": "array"
+        },
+        "area_limits_mm2": {
+          "additionalProperties": {
+            "type": "number"
+          },
+          "title": "Area Limits Mm2",
+          "type": "object"
+        },
+        "clearance_um": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Clearance Um",
+          "type": "integer"
+        },
+        "layer_offsets": {
+          "items": {
+            "$ref": "#/$defs/LayerOffsetSpec"
+          },
+          "title": "Layer Offsets",
+          "type": "array"
+        },
+        "printable_masks": {
+          "additionalProperties": {
+            "items": {
+              "$ref": "#/$defs/Polygon2D"
+            },
+            "type": "array"
+          },
+          "title": "Printable Masks",
+          "type": "object"
+        },
+        "profile_id": {
+          "minLength": 1,
+          "title": "Profile Id",
+          "type": "string"
+        },
+        "repeat_pitch_mm": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0.0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Repeat Pitch Mm"
+        },
+        "repetition_bounds": {
+          "items": {
+            "$ref": "#/$defs/RepetitionBounds"
+          },
+          "title": "Repetition Bounds",
+          "type": "array"
+        },
+        "reserved_fixtures": {
+          "items": {
+            "$ref": "#/$defs/Polygon2D"
+          },
+          "title": "Reserved Fixtures",
+          "type": "array"
+        },
+        "source": {
+          "minLength": 1,
+          "title": "Source",
+          "type": "string"
+        },
+        "text_templates": {
+          "items": {
+            "$ref": "#/$defs/TextTemplate"
+          },
+          "title": "Text Templates",
+          "type": "array"
+        },
+        "unit": {
+          "default": "mm",
+          "enum": [
+            "mm",
+            "um"
+          ],
+          "title": "Unit",
+          "type": "string"
+        }
+      },
+      "required": [
+        "profile_id",
+        "source"
+      ],
+      "title": "ProcessProfile",
+      "type": "object"
+    },
+    "RepetitionBounds": {
+      "description": "Per-field minimum and maximum permitted copy counts.",
+      "properties": {
+        "field": {
+          "$ref": "#/$defs/FieldType"
+        },
+        "max_copies": {
+          "minimum": 0,
+          "title": "Max Copies",
+          "type": "integer"
+        },
+        "min_copies": {
+          "default": 1,
+          "minimum": 0,
+          "title": "Min Copies",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "field",
+        "max_copies"
+      ],
+      "title": "RepetitionBounds",
+      "type": "object"
+    },
+    "ReplayRequest": {
+      "description": "POST /replay request payload (Report p. 23).",
+      "properties": {
+        "geometry": {
+          "$ref": "#/$defs/StripGeometry"
+        },
+        "instances": {
+          "items": {
+            "$ref": "#/$defs/Instance"
+          },
+          "title": "Instances",
+          "type": "array"
+        },
+        "plan": {
+          "$ref": "#/$defs/AuditPlan"
+        },
+        "revision": {
+          "$ref": "#/$defs/SourceRevision"
+        },
+        "traces": {
+          "items": {
+            "$ref": "#/$defs/ReplayTraceSpec"
+          },
+          "minItems": 1,
+          "title": "Traces",
+          "type": "array"
+        }
+      },
+      "required": [
+        "revision",
+        "geometry",
+        "plan",
+        "traces"
+      ],
+      "title": "ReplayRequest",
+      "type": "object"
+    },
+    "ReplayResponse": {
+      "description": "POST /replay response payload.",
+      "properties": {
+        "results": {
+          "items": {
+            "$ref": "#/$defs/ReplayTraceResult"
+          },
+          "title": "Results",
+          "type": "array"
+        },
+        "revision_digest": {
+          "title": "Revision Digest",
+          "type": "string"
+        }
+      },
+      "required": [
+        "revision_digest",
+        "results"
+      ],
+      "title": "ReplayResponse",
+      "type": "object"
+    },
+    "ReplayStep": {
+      "description": "One dispensing step in a sequential replay trace (Report p. 12).",
+      "properties": {
+        "incomplete_stock_units": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Incomplete Stock Units",
+          "type": "integer"
+        },
+        "outgoing_cells": {
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Outgoing Cells",
+          "type": "array"
+        },
+        "outgoing_complete": {
+          "title": "Outgoing Complete",
+          "type": "boolean"
+        },
+        "parent_component_cells": {
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Parent Component Cells",
+          "type": "array"
+        },
+        "remaining_stock_groups": {
+          "items": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "title": "Remaining Stock Groups",
+          "type": "array"
+        },
+        "step_index": {
+          "minimum": 1,
+          "title": "Step Index",
+          "type": "integer"
+        },
+        "stock_complete": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Stock Complete"
+        },
+        "total_stock_units": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Total Stock Units",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "step_index",
+        "parent_component_cells",
+        "outgoing_cells",
+        "outgoing_complete"
+      ],
+      "title": "ReplayStep",
+      "type": "object"
+    },
+    "ReplayStepSpec": {
+      "description": "Explicit single dispensing step input for POST /replay.",
+      "properties": {
+        "outgoing_cells": {
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Outgoing Cells",
+          "type": "array"
+        },
+        "parent_component_cells": {
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Parent Component Cells",
+          "type": "array"
+        }
+      },
+      "required": [
+        "parent_component_cells",
+        "outgoing_cells"
+      ],
+      "title": "ReplayStepSpec",
+      "type": "object"
+    },
+    "ReplayTraceResult": {
+      "description": "Full sequential trace audit without double-counting incomplete pockets (Report p. 12).",
+      "properties": {
+        "complete_issues": {
+          "minimum": 0,
+          "title": "Complete Issues",
+          "type": "integer"
+        },
+        "first_blocked_request_step": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "First Blocked Request Step"
+        },
+        "first_stock_failure_step": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "First Stock Failure Step"
+        },
+        "joint_proper_splits": {
+          "minimum": 0,
+          "title": "Joint Proper Splits",
+          "type": "integer"
+        },
+        "peak_incomplete_stock_units": {
+          "minimum": 0,
+          "title": "Peak Incomplete Stock Units",
+          "type": "integer"
+        },
+        "scenario_id": {
+          "default": "nominal",
+          "title": "Scenario Id",
+          "type": "string"
+        },
+        "steps": {
+          "items": {
+            "$ref": "#/$defs/ReplayStep"
+          },
+          "minItems": 1,
+          "title": "Steps",
+          "type": "array"
+        },
+        "total_issues": {
+          "minimum": 1,
+          "title": "Total Issues",
+          "type": "integer"
+        },
+        "total_proper_splits": {
+          "minimum": 0,
+          "title": "Total Proper Splits",
+          "type": "integer"
+        },
+        "trace_id": {
+          "minLength": 1,
+          "title": "Trace Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "trace_id",
+        "steps",
+        "complete_issues",
+        "total_issues",
+        "joint_proper_splits",
+        "total_proper_splits",
+        "peak_incomplete_stock_units"
+      ],
+      "title": "ReplayTraceResult",
+      "type": "object"
+    },
+    "ReplayTraceSpec": {
+      "description": "Named sequential dispensing trace.",
+      "properties": {
+        "steps": {
+          "items": {
+            "$ref": "#/$defs/ReplayStepSpec"
+          },
+          "minItems": 1,
+          "title": "Steps",
+          "type": "array"
+        },
+        "trace_id": {
+          "minLength": 1,
+          "title": "Trace Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "trace_id",
+        "steps"
+      ],
+      "title": "ReplayTraceSpec",
+      "type": "object"
+    },
+    "ResultBundle": {
+      "description": "Complete replayable engineering decision bundle (Report pp. 5, 32).",
+      "properties": {
+        "bundle_id": {
+          "minLength": 1,
+          "title": "Bundle Id",
+          "type": "string"
+        },
+        "deltas": {
+          "items": {
+            "$ref": "#/$defs/DesignDelta"
+          },
+          "title": "Deltas",
+          "type": "array"
+        },
+        "evidence_level": {
+          "$ref": "#/$defs/EvidenceLevel"
+        },
+        "execution_mode_used": {
+          "$ref": "#/$defs/ExecutionMode",
+          "default": "exhaustive"
+        },
+        "export_restrictions": {
+          "$ref": "#/$defs/ExportRestrictions"
+        },
+        "failures": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Failures",
+          "type": "array"
+        },
+        "independent_check_passed": {
+          "default": false,
+          "title": "Independent Check Passed",
+          "type": "boolean"
+        },
+        "input_digests": {
+          "$ref": "#/$defs/InputDigests"
+        },
+        "intact_control": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ComponentOutcome"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "population_summary": {
+          "additionalProperties": {
+            "$ref": "#/$defs/PopulationSummary"
+          },
+          "propertyNames": {
+            "$ref": "#/$defs/PopulationProfile"
+          },
+          "title": "Population Summary",
+          "type": "object"
+        },
+        "replay_results": {
+          "items": {
+            "$ref": "#/$defs/ReplayTraceResult"
+          },
+          "title": "Replay Results",
+          "type": "array"
+        },
+        "sample_events": {
+          "items": {
+            "$ref": "#/$defs/EventOutcome"
+          },
+          "title": "Sample Events",
+          "type": "array"
+        },
+        "scarcity_bound": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ScarcityBound"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "solver_elapsed_s": {
+          "anyOf": [
+            {
+              "minimum": 0.0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Solver Elapsed S"
+        },
+        "solver_proof_status": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SolverProofStatus"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "triage_queue": {
+          "items": {
+            "$ref": "#/$defs/TriageItem"
+          },
+          "title": "Triage Queue",
+          "type": "array"
+        },
+        "visual_test_results": {
+          "items": {
+            "$ref": "#/$defs/VisualTrialResult"
+          },
+          "title": "Visual Test Results",
+          "type": "array"
+        }
+      },
+      "required": [
+        "bundle_id",
+        "input_digests",
+        "evidence_level"
+      ],
+      "title": "ResultBundle",
+      "type": "object"
+    },
+    "ReviewState": {
+      "description": "Human reviewer disposition for an Instance (Report pp. 5-7).",
+      "enum": [
+        "unreviewed",
+        "confirmed",
+        "edited",
+        "rejected",
+        "blocked_conflict"
+      ],
+      "title": "ReviewState",
+      "type": "string"
+    },
+    "RobustnessMetrics": {
+      "description": "Stable <= Worst <= Mean coverage across joint scenarios (Report p. 13).",
+      "properties": {
+        "mean": {
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Mean",
+          "type": "number"
+        },
+        "nominal": {
+          "anyOf": [
+            {
+              "maximum": 1.0,
+              "minimum": 0.0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Nominal"
+        },
+        "stable": {
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Stable",
+          "type": "number"
+        },
+        "worst": {
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Worst",
+          "type": "number"
+        }
+      },
+      "required": [
+        "mean",
+        "worst",
+        "stable"
+      ],
+      "title": "RobustnessMetrics",
+      "type": "object"
+    },
+    "ScarcityBound": {
+      "description": "Pre-search count / bipartite ceiling diagnosing impossible targets (Report pp. 18, 28).",
+      "properties": {
+        "bipartite_upper_bound": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Bipartite Upper Bound"
+        },
+        "count_ceiling_fraction": {
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Count Ceiling Fraction",
+          "type": "number"
+        },
+        "explanation": {
+          "title": "Explanation",
+          "type": "string"
+        },
+        "max_joint_events_by_count": {
+          "minimum": 0,
+          "title": "Max Joint Events By Count",
+          "type": "integer"
+        },
+        "rules_out_target": {
+          "default": false,
+          "title": "Rules Out Target",
+          "type": "boolean"
+        },
+        "total_events": {
+          "minimum": 0,
+          "title": "Total Events",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "max_joint_events_by_count",
+        "total_events",
+        "count_ceiling_fraction",
+        "explanation"
+      ],
+      "title": "ScarcityBound",
+      "type": "object"
+    },
+    "SeamPolyline": {
+      "description": "Shared-edge seam segment between two neighboring cells.",
+      "properties": {
+        "allowed": {
+          "default": true,
+          "title": "Allowed",
+          "type": "boolean"
+        },
+        "cell_a": {
+          "minLength": 1,
+          "title": "Cell A",
+          "type": "string"
+        },
+        "cell_b": {
+          "minLength": 1,
+          "title": "Cell B",
+          "type": "string"
+        },
+        "exposed_access": {
+          "default": true,
+          "title": "Exposed Access",
+          "type": "boolean"
+        },
+        "kerf_width": {
+          "default": 0.0,
+          "minimum": 0.0,
+          "title": "Kerf Width",
+          "type": "number"
+        },
+        "points": {
+          "items": {
+            "$ref": "#/$defs/Point2D"
+          },
+          "minItems": 2,
+          "title": "Points",
+          "type": "array"
+        },
+        "seam_id": {
+          "minLength": 1,
+          "title": "Seam Id",
+          "type": "string"
+        },
+        "uncertainty_band": {
+          "default": 0.0,
+          "minimum": 0.0,
+          "title": "Uncertainty Band",
+          "type": "number"
+        }
+      },
+      "required": [
+        "seam_id",
+        "cell_a",
+        "cell_b",
+        "points"
+      ],
+      "title": "SeamPolyline",
+      "type": "object"
+    },
+    "SolverProofStatus": {
+      "description": "OR-Tools CP-SAT / exact search proof status (Report p. 18).",
+      "enum": [
+        "OPTIMAL",
+        "FEASIBLE",
+        "INFEASIBLE",
+        "UNKNOWN",
+        "MODEL_INVALID"
+      ],
+      "title": "SolverProofStatus",
+      "type": "string"
+    },
+    "SourceRevision": {
+      "description": "Immutable provenance & calibration record for one strip artwork revision (Report p. 5).",
+      "properties": {
+        "artifact_digest": {
+          "minLength": 8,
+          "title": "Artifact Digest",
+          "type": "string"
+        },
+        "design_id": {
+          "minLength": 1,
+          "title": "Design Id",
+          "type": "string"
+        },
+        "evidence_level": {
+          "$ref": "#/$defs/EvidenceLevel",
+          "default": "photo_audit"
+        },
+        "forward_transform": {
+          "$ref": "#/$defs/Transform2D"
+        },
+        "height": {
+          "exclusiveMinimum": 0.0,
+          "title": "Height",
+          "type": "number"
+        },
+        "inverse_transform": {
+          "$ref": "#/$defs/Transform2D"
+        },
+        "model_provenance": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Model Provenance"
+        },
+        "notes": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Notes"
+        },
+        "parent_revision_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Parent Revision Id"
+        },
+        "product_id": {
+          "minLength": 1,
+          "title": "Product Id",
+          "type": "string"
+        },
+        "reviewer": {
+          "minLength": 1,
+          "title": "Reviewer",
+          "type": "string"
+        },
+        "revision_id": {
+          "minLength": 1,
+          "title": "Revision Id",
+          "type": "string"
+        },
+        "scale_evidence": {
+          "minLength": 1,
+          "title": "Scale Evidence",
+          "type": "string"
+        },
+        "side": {
+          "default": "foil_back",
+          "enum": [
+            "foil_back",
+            "pocket_front",
+            "synthetic_flat"
+          ],
+          "title": "Side",
+          "type": "string"
+        },
+        "source_permission": {
+          "minLength": 1,
+          "title": "Source Permission",
+          "type": "string"
+        },
+        "timestamp": {
+          "format": "date-time",
+          "title": "Timestamp",
+          "type": "string"
+        },
+        "unit": {
+          "default": "mm",
+          "enum": [
+            "mm",
+            "um",
+            "px",
+            "normalized"
+          ],
+          "title": "Unit",
+          "type": "string"
+        },
+        "width": {
+          "exclusiveMinimum": 0.0,
+          "title": "Width",
+          "type": "number"
+        }
+      },
+      "required": [
+        "revision_id",
+        "design_id",
+        "product_id",
+        "source_permission",
+        "artifact_digest",
+        "width",
+        "height",
+        "scale_evidence",
+        "reviewer"
+      ],
+      "title": "SourceRevision",
+      "type": "object"
+    },
+    "StripGeometry": {
+      "description": "Grid-agnostic blister-strip topology and polygon representation (Report p. 5, 10).\n\nSupports arbitrary r x c grids as well as irregular non-grid cell graphs.",
+      "properties": {
+        "cells": {
+          "items": {
+            "$ref": "#/$defs/CellGeometry"
+          },
+          "minItems": 1,
+          "title": "Cells",
+          "type": "array"
+        },
+        "default_loss_band": {
+          "default": 0.0,
+          "minimum": 0.0,
+          "title": "Default Loss Band",
+          "type": "number"
+        },
+        "geometry_id": {
+          "minLength": 1,
+          "title": "Geometry Id",
+          "type": "string"
+        },
+        "grid_shape": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GridShape"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "neighbor_pairs": {
+          "items": {
+            "maxItems": 2,
+            "minItems": 2,
+            "prefixItems": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "type": "array"
+          },
+          "title": "Neighbor Pairs",
+          "type": "array"
+        },
+        "oriented_outline": {
+          "$ref": "#/$defs/Polygon2D"
+        },
+        "path_policy": {
+          "default": "unrestricted_shared_edge",
+          "title": "Path Policy",
+          "type": "string"
+        },
+        "pre_existing_edges": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Pre Existing Edges",
+          "type": "array"
+        },
+        "seam_polylines": {
+          "items": {
+            "$ref": "#/$defs/SeamPolyline"
+          },
+          "title": "Seam Polylines",
+          "type": "array"
+        },
+        "unit": {
+          "default": "mm",
+          "enum": [
+            "mm",
+            "um",
+            "px",
+            "normalized"
+          ],
+          "title": "Unit",
+          "type": "string"
+        }
+      },
+      "required": [
+        "geometry_id",
+        "oriented_outline",
+        "cells"
+      ],
+      "title": "StripGeometry",
+      "type": "object"
+    },
+    "TextTemplate": {
+      "description": "Approved printable template envelope for a single field or grouped packet (Report pp. 8, 16).",
+      "properties": {
+        "allocated_area_mm2": {
+          "exclusiveMinimum": 0.0,
+          "title": "Allocated Area Mm2",
+          "type": "number"
+        },
+        "allowed_rotations_deg": {
+          "items": {
+            "type": "integer"
+          },
+          "title": "Allowed Rotations Deg",
+          "type": "array"
+        },
+        "fields": {
+          "items": {
+            "$ref": "#/$defs/FieldType"
+          },
+          "minItems": 1,
+          "title": "Fields",
+          "type": "array"
+        },
+        "height": {
+          "exclusiveMinimum": 0.0,
+          "title": "Height",
+          "type": "number"
+        },
+        "layer": {
+          "$ref": "#/$defs/LayerType"
+        },
+        "mandatory_prefix": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Mandatory Prefix"
+        },
+        "template_id": {
+          "minLength": 1,
+          "title": "Template Id",
+          "type": "string"
+        },
+        "unit": {
+          "default": "mm",
+          "enum": [
+            "mm",
+            "um"
+          ],
+          "title": "Unit",
+          "type": "string"
+        },
+        "width": {
+          "exclusiveMinimum": 0.0,
+          "title": "Width",
+          "type": "number"
+        }
+      },
+      "required": [
+        "template_id",
+        "fields",
+        "layer",
+        "width",
+        "height",
+        "allocated_area_mm2"
+      ],
+      "title": "TextTemplate",
+      "type": "object"
+    },
+    "Transform2D": {
+      "description": "3x3 planar homography matrix stored row-major (9 finite entries).",
+      "properties": {
+        "matrix": {
+          "items": {
+            "type": "number"
+          },
+          "maxItems": 9,
+          "minItems": 9,
+          "title": "Matrix",
+          "type": "array"
+        }
+      },
+      "required": [
+        "matrix"
+      ],
+      "title": "Transform2D",
+      "type": "object"
+    },
+    "TriageItem": {
+      "description": "Prioritized review item ranked by joint uncertainty impact (Report p. 7).",
+      "properties": {
+        "affects_protected_cases": {
+          "default": false,
+          "title": "Affects Protected Cases",
+          "type": "boolean"
+        },
+        "changed_field_events": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Changed Field Events",
+          "type": "integer"
+        },
+        "changed_joint_events": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Changed Joint Events",
+          "type": "integer"
+        },
+        "instance_id": {
+          "minLength": 1,
+          "title": "Instance Id",
+          "type": "string"
+        },
+        "is_blocker": {
+          "default": false,
+          "title": "Is Blocker",
+          "type": "boolean"
+        },
+        "linked_instance_ids": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Linked Instance Ids",
+          "type": "array"
+        },
+        "priority_rank": {
+          "minimum": 1,
+          "title": "Priority Rank",
+          "type": "integer"
+        },
+        "reason": {
+          "title": "Reason",
+          "type": "string"
+        }
+      },
+      "required": [
+        "instance_id",
+        "priority_rank",
+        "reason"
+      ],
+      "title": "TriageItem",
+      "type": "object"
+    },
+    "ValidateRequest": {
+      "description": "POST /validate request payload (Report p. 23).",
+      "properties": {
+        "geometry": {
+          "$ref": "#/$defs/StripGeometry"
+        },
+        "instances": {
+          "items": {
+            "$ref": "#/$defs/Instance"
+          },
+          "title": "Instances",
+          "type": "array"
+        },
+        "process_profile": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProcessProfile"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "revision": {
+          "$ref": "#/$defs/SourceRevision"
+        }
+      },
+      "required": [
+        "revision",
+        "geometry"
+      ],
+      "title": "ValidateRequest",
+      "type": "object"
+    },
+    "ValidateResponse": {
+      "description": "POST /validate response carrying blockers, evidence level, and revision digest.",
+      "properties": {
+        "allowed_evidence_level": {
+          "$ref": "#/$defs/EvidenceLevel"
+        },
+        "blockers": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Blockers",
+          "type": "array"
+        },
+        "geometry_errors": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Geometry Errors",
+          "type": "array"
+        },
+        "permitted_operations": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Permitted Operations",
+          "type": "array"
+        },
+        "revision_digest": {
+          "title": "Revision Digest",
+          "type": "string"
+        },
+        "scale_calibrated": {
+          "default": false,
+          "title": "Scale Calibrated",
+          "type": "boolean"
+        },
+        "valid": {
+          "title": "Valid",
+          "type": "boolean"
+        },
+        "withheld_reasons": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "title": "Withheld Reasons",
+          "type": "object"
+        }
+      },
+      "required": [
+        "valid",
+        "allowed_evidence_level",
+        "revision_digest"
+      ],
+      "title": "ValidateResponse",
+      "type": "object"
+    },
+    "VisualRecognitionOutcome": {
+      "description": "Blind visual recognition classification (Report p. 19).",
+      "enum": [
+        "exact_localized",
+        "wrong",
+        "abstained",
+        "partial",
+        "missing"
+      ],
+      "title": "VisualRecognitionOutcome",
+      "type": "string"
+    },
+    "VisualTestRequest": {
+      "description": "POST /visual-test blind fragment evaluation request (Report pp. 19, 23).",
+      "properties": {
+        "conditions": {
+          "items": {
+            "enum": [
+              "clean",
+              "blur",
+              "glare",
+              "perspective",
+              "combined"
+            ],
+            "type": "string"
+          },
+          "title": "Conditions",
+          "type": "array"
+        },
+        "event_ids": {
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Event Ids",
+          "type": "array"
+        },
+        "geometry": {
+          "$ref": "#/$defs/StripGeometry"
+        },
+        "instances": {
+          "items": {
+            "$ref": "#/$defs/Instance"
+          },
+          "title": "Instances",
+          "type": "array"
+        },
+        "model_id": {
+          "default": "gemini-helium",
+          "title": "Model Id",
+          "type": "string"
+        },
+        "render_dpi": {
+          "default": 300,
+          "exclusiveMinimum": 0,
+          "title": "Render Dpi",
+          "type": "integer"
+        },
+        "revision": {
+          "$ref": "#/$defs/SourceRevision"
+        },
+        "seed": {
+          "default": 42,
+          "title": "Seed",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "revision",
+        "geometry",
+        "event_ids"
+      ],
+      "title": "VisualTestRequest",
+      "type": "object"
+    },
+    "VisualTestResponse": {
+      "description": "POST /visual-test response keeping geometry and model recognition separate.",
+      "properties": {
+        "matrix_counts": {
+          "additionalProperties": {
+            "type": "integer"
+          },
+          "title": "Matrix Counts",
+          "type": "object"
+        },
+        "revision_digest": {
+          "title": "Revision Digest",
+          "type": "string"
+        },
+        "total_model_calls": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Total Model Calls",
+          "type": "integer"
+        },
+        "trials": {
+          "items": {
+            "$ref": "#/$defs/VisualTrialResult"
+          },
+          "title": "Trials",
+          "type": "array"
+        }
+      },
+      "required": [
+        "revision_digest"
+      ],
+      "title": "VisualTestResponse",
+      "type": "object"
+    },
+    "VisualTrialResult": {
+      "description": "Isolated-fragment blind visual recognition trial (Report p. 19).",
+      "properties": {
+        "condition": {
+          "default": "clean",
+          "title": "Condition",
+          "type": "string"
+        },
+        "event_id": {
+          "minLength": 1,
+          "title": "Event Id",
+          "type": "string"
+        },
+        "geometry_complete": {
+          "title": "Geometry Complete",
+          "type": "boolean"
+        },
+        "interpretation": {
+          "title": "Interpretation",
+          "type": "string"
+        },
+        "model_id": {
+          "title": "Model Id",
+          "type": "string"
+        },
+        "piece_role": {
+          "$ref": "#/$defs/ComponentRole"
+        },
+        "recognition_outcome": {
+          "$ref": "#/$defs/VisualRecognitionOutcome"
+        },
+        "render_dpi": {
+          "default": 300,
+          "exclusiveMinimum": 0,
+          "title": "Render Dpi",
+          "type": "integer"
+        },
+        "seed": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Seed"
+        },
+        "transcribed_fields": {
+          "additionalProperties": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "title": "Transcribed Fields",
+          "type": "object"
+        },
+        "trial_id": {
+          "minLength": 1,
+          "title": "Trial Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "trial_id",
+        "event_id",
+        "piece_role",
+        "model_id",
+        "geometry_complete",
+        "recognition_outcome",
+        "interpretation"
+      ],
+      "title": "VisualTrialResult",
+      "type": "object"
+    },
+    "WorkloadLimits": {
+      "description": "Interactive enumeration and solver caps (Report p. 29).",
+      "properties": {
+        "max_cells_exhaustive": {
+          "default": 15,
+          "minimum": 1,
+          "title": "Max Cells Exhaustive",
+          "type": "integer"
+        },
+        "max_events_interactive": {
+          "default": 5000,
+          "minimum": 1,
+          "title": "Max Events Interactive",
+          "type": "integer"
+        },
+        "max_scenarios_interactive": {
+          "default": 25,
+          "minimum": 1,
+          "title": "Max Scenarios Interactive",
+          "type": "integer"
+        },
+        "memory_limit_mb": {
+          "default": 1024,
+          "minimum": 64,
+          "title": "Memory Limit Mb",
+          "type": "integer"
+        },
+        "solver_time_limit_s": {
+          "default": 15.0,
+          "exclusiveMinimum": 0.0,
+          "title": "Solver Time Limit S",
+          "type": "number"
+        }
+      },
+      "title": "WorkloadLimits",
+      "type": "object"
+    }
+  },
+  "description": "Aggregate root schema exporting all 6 core records and 8 API contracts.",
+  "properties": {
+    "audit_plan": {
+      "$ref": "#/$defs/AuditPlan"
+    },
+    "audit_request": {
+      "$ref": "#/$defs/AuditRequest"
+    },
+    "audit_response": {
+      "$ref": "#/$defs/AuditResponse"
+    },
+    "budget_request": {
+      "$ref": "#/$defs/BudgetRequest"
+    },
+    "budget_response": {
+      "$ref": "#/$defs/BudgetResponse"
+    },
+    "design_snapshot": {
+      "$ref": "#/$defs/DesignSnapshot"
+    },
+    "extract_request": {
+      "$ref": "#/$defs/ExtractRequest"
+    },
+    "extract_response": {
+      "$ref": "#/$defs/ExtractResponse"
+    },
+    "health_response": {
+      "$ref": "#/$defs/HealthResponse"
+    },
+    "instance": {
+      "$ref": "#/$defs/Instance"
+    },
+    "optimize_request": {
+      "$ref": "#/$defs/OptimizeRequest"
+    },
+    "optimize_response": {
+      "$ref": "#/$defs/OptimizeResponse"
+    },
+    "process_profile": {
+      "$ref": "#/$defs/ProcessProfile"
+    },
+    "replay_request": {
+      "$ref": "#/$defs/ReplayRequest"
+    },
+    "replay_response": {
+      "$ref": "#/$defs/ReplayResponse"
+    },
+    "result_bundle": {
+      "$ref": "#/$defs/ResultBundle"
+    },
+    "source_revision": {
+      "$ref": "#/$defs/SourceRevision"
+    },
+    "strip_geometry": {
+      "$ref": "#/$defs/StripGeometry"
+    },
+    "validate_request": {
+      "$ref": "#/$defs/ValidateRequest"
+    },
+    "validate_response": {
+      "$ref": "#/$defs/ValidateResponse"
+    },
+    "visual_test_request": {
+      "$ref": "#/$defs/VisualTestRequest"
+    },
+    "visual_test_response": {
+      "$ref": "#/$defs/VisualTestResponse"
+    }
+  },
+  "required": [
+    "source_revision",
+    "instance",
+    "strip_geometry",
+    "process_profile",
+    "audit_plan",
+    "result_bundle",
+    "design_snapshot",
+    "extract_request",
+    "extract_response",
+    "validate_request",
+    "validate_response",
+    "audit_request",
+    "audit_response",
+    "replay_request",
+    "replay_response",
+    "optimize_request",
+    "optimize_response",
+    "budget_request",
+    "budget_response",
+    "visual_test_request",
+    "visual_test_response",
+    "health_response"
+  ],
+  "title": "_StripLintContractRoot",
+  "type": "object"
+}

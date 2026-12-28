@@ -1,0 +1,476 @@
+{
+  "bundle_id": "bundle-2x5-cg-reference",
+  "input_digests": {
+    "revision_digest": "04897d6cdb79b659a2f7a5b56d175db2fc2f24f64ac63c38a5d7f973c86b9dbe",
+    "geometry_digest": "e4a9f55e63f46a449a7bac657236e58195d70b33a837115723f86d47a2644a5c",
+    "profile_digest": "d35f77fe615a281d56e008c92ac9c99533cfdf6d968819dfc991ffd484b8fcfb",
+    "plan_digest": "a6f0e5472b03bdfec4daa7b93ae737c87b3b7b1c80f220b912c1b3efdf753047"
+  },
+  "evidence_level": "design_simulation",
+  "execution_mode_used": "exhaustive",
+  "population_summary": {
+    "rectangular": {
+      "profile": "rectangular",
+      "total_events": 44,
+      "outgoing_successes": 27,
+      "joint_successes": 19,
+      "pair_successes": 6,
+      "pair_total": 13,
+      "singleton_successes": 2,
+      "singleton_total": 10,
+      "outgoing_metrics": {
+        "mean": 0.6136363636363636,
+        "worst": 0.6136363636363636,
+        "stable": 0.6136363636363636,
+        "nominal": 0.6136363636363636
+      },
+      "joint_metrics": {
+        "mean": 0.4318181818181818,
+        "worst": 0.4318181818181818,
+        "stable": 0.4318181818181818,
+        "nominal": 0.4318181818181818
+      },
+      "unknown_field_rate": 0.0,
+      "sampled": false
+    },
+    "all_connected": {
+      "profile": "all_connected",
+      "total_events": 274,
+      "outgoing_successes": 247,
+      "joint_successes": 48,
+      "pair_successes": 6,
+      "pair_total": 13,
+      "singleton_successes": 2,
+      "singleton_total": 10,
+      "outgoing_metrics": {
+        "mean": 0.9014598540145985,
+        "worst": 0.9014598540145985,
+        "stable": 0.9014598540145985,
+        "nominal": 0.9014598540145985
+      },
+      "joint_metrics": {
+        "mean": 0.17518248175182483,
+        "worst": 0.17518248175182483,
+        "stable": 0.17518248175182483,
+        "nominal": 0.17518248175182483
+      },
+      "unknown_field_rate": 0.0,
+      "sampled": false
+    },
+    "connected_stock": {
+      "profile": "connected_stock",
+      "total_events": 90,
+      "outgoing_successes": 69,
+      "joint_successes": 48,
+      "pair_successes": 6,
+      "pair_total": 13,
+      "singleton_successes": 2,
+      "singleton_total": 10,
+      "outgoing_metrics": {
+        "mean": 0.7666666666666667,
+        "worst": 0.7666666666666667,
+        "stable": 0.7666666666666667,
+        "nominal": 0.7666666666666667
+      },
+      "joint_metrics": {
+        "mean": 0.5333333333333333,
+        "worst": 0.5333333333333333,
+        "stable": 0.5333333333333333,
+        "nominal": 0.5333333333333333
+      },
+      "unknown_field_rate": 0.0,
+      "sampled": false
+    }
+  },
+  "intact_control": {
+    "component_id": "intact-strip",
+    "role": "intact",
+    "cell_ids": [
+      "A",
+      "B",
+      "C",
+      "D",
+      "E",
+      "F",
+      "G",
+      "H",
+      "I",
+      "J"
+    ],
+    "field_outcomes": [
+      {
+        "field": "NAME",
+        "state": "PRESERVED",
+        "retained_instance_id": "inst-CG-C-name",
+        "missing_reason": null,
+        "note": null
+      },
+      {
+        "field": "STRENGTH",
+        "state": "PRESERVED",
+        "retained_instance_id": "inst-CG-C-strength",
+        "missing_reason": null,
+        "note": null
+      },
+      {
+        "field": "BATCH",
+        "state": "PRESERVED",
+        "retained_instance_id": "inst-CG-C-batch",
+        "missing_reason": null,
+        "note": null
+      },
+      {
+        "field": "EXPIRY",
+        "state": "PRESERVED",
+        "retained_instance_id": "inst-CG-C-expiry",
+        "missing_reason": null,
+        "note": null
+      }
+    ],
+    "status": "COMPLETE"
+  },
+  "sample_events": [
+    {
+      "event_id": "evt-CH",
+      "scenario_id": "nominal",
+      "outgoing_cells": [
+        "C",
+        "H"
+      ],
+      "outgoing": {
+        "component_id": "out-CH",
+        "role": "outgoing",
+        "cell_ids": [
+          "C",
+          "H"
+        ],
+        "field_outcomes": [
+          {
+            "field": "NAME",
+            "state": "PRESERVED",
+            "retained_instance_id": "inst-CG-C-name",
+            "missing_reason": null,
+            "note": null
+          },
+          {
+            "field": "STRENGTH",
+            "state": "PRESERVED",
+            "retained_instance_id": "inst-CG-C-strength",
+            "missing_reason": null,
+            "note": null
+          },
+          {
+            "field": "BATCH",
+            "state": "PRESERVED",
+            "retained_instance_id": "inst-CG-C-batch",
+            "missing_reason": null,
+            "note": null
+          },
+          {
+            "field": "EXPIRY",
+            "state": "PRESERVED",
+            "retained_instance_id": "inst-CG-C-expiry",
+            "missing_reason": null,
+            "note": null
+          }
+        ],
+        "status": "COMPLETE"
+      },
+      "stock_components": [
+        {
+          "component_id": "stock-ABFG",
+          "role": "stock",
+          "cell_ids": [
+            "A",
+            "B",
+            "F",
+            "G"
+          ],
+          "field_outcomes": [
+            {
+              "field": "NAME",
+              "state": "PRESERVED",
+              "retained_instance_id": "inst-CG-G-name",
+              "missing_reason": null,
+              "note": null
+            },
+            {
+              "field": "STRENGTH",
+              "state": "PRESERVED",
+              "retained_instance_id": "inst-CG-G-strength",
+              "missing_reason": null,
+              "note": null
+            },
+            {
+              "field": "BATCH",
+              "state": "PRESERVED",
+              "retained_instance_id": "inst-CG-G-batch",
+              "missing_reason": null,
+              "note": null
+            },
+            {
+              "field": "EXPIRY",
+              "state": "PRESERVED",
+              "retained_instance_id": "inst-CG-G-expiry",
+              "missing_reason": null,
+              "note": null
+            }
+          ],
+          "status": "COMPLETE"
+        },
+        {
+          "component_id": "stock-DEIJ",
+          "role": "stock",
+          "cell_ids": [
+            "D",
+            "E",
+            "I",
+            "J"
+          ],
+          "field_outcomes": [
+            {
+              "field": "NAME",
+              "state": "MISSING",
+              "retained_instance_id": null,
+              "missing_reason": "outside",
+              "note": null
+            },
+            {
+              "field": "STRENGTH",
+              "state": "MISSING",
+              "retained_instance_id": null,
+              "missing_reason": "outside",
+              "note": null
+            },
+            {
+              "field": "BATCH",
+              "state": "MISSING",
+              "retained_instance_id": null,
+              "missing_reason": "outside",
+              "note": null
+            },
+            {
+              "field": "EXPIRY",
+              "state": "MISSING",
+              "retained_instance_id": null,
+              "missing_reason": "outside",
+              "note": null
+            }
+          ],
+          "status": "FAILED_MISSING"
+        }
+      ],
+      "outgoing_passes": true,
+      "stock_passes": false,
+      "joint_passes": false,
+      "incomplete_stock_units": 4
+    }
+  ],
+  "triage_queue": [],
+  "scarcity_bound": {
+    "max_joint_events_by_count": 90,
+    "total_events": 274,
+    "count_ceiling_fraction": 0.3284671532846715,
+    "bipartite_upper_bound": null,
+    "rules_out_target": true,
+    "explanation": "Two packets allow at most 90/274 (32.85%) joint successes by piece-count ceiling; a 35% target (96/274) requires at least one additional packet."
+  },
+  "solver_proof_status": "OPTIMAL",
+  "solver_elapsed_s": 0.012,
+  "independent_check_passed": true,
+  "deltas": [
+    {
+      "candidate_id": "CH",
+      "baseline_id": "CG",
+      "outgoing_lost_ids": [],
+      "outgoing_gained_ids": [],
+      "joint_lost_ids": [],
+      "joint_gained_ids": [],
+      "extra_copies_by_field": {},
+      "extra_area_by_layer_mm2": {},
+      "accepted_under_floors": false,
+      "rejection_reasons": [
+        "Pair coverage regresses from 6/13 to 5/13"
+      ]
+    },
+    {
+      "candidate_id": "DG",
+      "baseline_id": "CG",
+      "outgoing_lost_ids": [],
+      "outgoing_gained_ids": [],
+      "joint_lost_ids": [],
+      "joint_gained_ids": [],
+      "extra_copies_by_field": {},
+      "extra_area_by_layer_mm2": {},
+      "accepted_under_floors": false,
+      "rejection_reasons": [
+        "Outgoing coverage regresses from 247/274 to 238/274"
+      ]
+    },
+    {
+      "candidate_id": "CGJ",
+      "baseline_id": "CG",
+      "outgoing_lost_ids": [],
+      "outgoing_gained_ids": [],
+      "joint_lost_ids": [],
+      "joint_gained_ids": [],
+      "extra_copies_by_field": {
+        "NAME": 1,
+        "STRENGTH": 1,
+        "BATCH": 1,
+        "EXPIRY": 1
+      },
+      "extra_area_by_layer_mm2": {
+        "registered_artwork": 240.0
+      },
+      "accepted_under_floors": true,
+      "rejection_reasons": []
+    },
+    {
+      "candidate_id": "BEG",
+      "baseline_id": "CG",
+      "outgoing_lost_ids": [],
+      "outgoing_gained_ids": [],
+      "joint_lost_ids": [],
+      "joint_gained_ids": [],
+      "extra_copies_by_field": {
+        "NAME": 1,
+        "STRENGTH": 1,
+        "BATCH": 1,
+        "EXPIRY": 1
+      },
+      "extra_area_by_layer_mm2": {
+        "registered_artwork": 240.0
+      },
+      "accepted_under_floors": true,
+      "rejection_reasons": []
+    }
+  ],
+  "replay_results": [
+    {
+      "trace_id": "trace-report-p12-CG",
+      "scenario_id": "nominal",
+      "steps": [
+        {
+          "step_index": 1,
+          "parent_component_cells": [
+            "A",
+            "B",
+            "C",
+            "D",
+            "E",
+            "F",
+            "G",
+            "H",
+            "I",
+            "J"
+          ],
+          "outgoing_cells": [
+            "A",
+            "B",
+            "C"
+          ],
+          "outgoing_complete": true,
+          "remaining_stock_groups": [
+            [
+              "D",
+              "E",
+              "F",
+              "G",
+              "H",
+              "I",
+              "J"
+            ]
+          ],
+          "stock_complete": true,
+          "incomplete_stock_units": 0,
+          "total_stock_units": 7
+        },
+        {
+          "step_index": 2,
+          "parent_component_cells": [
+            "D",
+            "E",
+            "F",
+            "G",
+            "H",
+            "I",
+            "J"
+          ],
+          "outgoing_cells": [
+            "F",
+            "G"
+          ],
+          "outgoing_complete": true,
+          "remaining_stock_groups": [
+            [
+              "D",
+              "E",
+              "H",
+              "I",
+              "J"
+            ]
+          ],
+          "stock_complete": false,
+          "incomplete_stock_units": 5,
+          "total_stock_units": 5
+        },
+        {
+          "step_index": 3,
+          "parent_component_cells": [
+            "D",
+            "E",
+            "H",
+            "I",
+            "J"
+          ],
+          "outgoing_cells": [
+            "D",
+            "E",
+            "I",
+            "J"
+          ],
+          "outgoing_complete": false,
+          "remaining_stock_groups": [
+            [
+              "H"
+            ]
+          ],
+          "stock_complete": false,
+          "incomplete_stock_units": 1,
+          "total_stock_units": 1
+        },
+        {
+          "step_index": 4,
+          "parent_component_cells": [
+            "H"
+          ],
+          "outgoing_cells": [
+            "H"
+          ],
+          "outgoing_complete": false,
+          "remaining_stock_groups": [],
+          "stock_complete": null,
+          "incomplete_stock_units": 0,
+          "total_stock_units": 0
+        }
+      ],
+      "complete_issues": 2,
+      "total_issues": 4,
+      "joint_proper_splits": 1,
+      "total_proper_splits": 3,
+      "first_stock_failure_step": 2,
+      "peak_incomplete_stock_units": 5,
+      "first_blocked_request_step": null
+    }
+  ],
+  "visual_test_results": [],
+  "failures": [],
+  "export_restrictions": {
+    "non_regulatory_audit_only": true,
+    "permits_pack_release": false,
+    "permits_clinical_advice": false,
+    "withheld_operations": [],
+    "disclaimer": "Engineering audit and decision-support output only. Does not establish regulatory approval, clinical advice, manufacturing readiness, or pack release authorization."
+  }
+}

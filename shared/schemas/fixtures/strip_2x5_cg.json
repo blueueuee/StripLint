@@ -1,0 +1,1509 @@
+{
+  "design_label": "CG",
+  "revision": {
+    "revision_id": "rev-2x5-cg-v1",
+    "parent_revision_id": null,
+    "design_id": "design-2x5-cg",
+    "product_id": "prod-synthamol-500mg",
+    "source_permission": "authorized_synthetic_fixture",
+    "artifact_digest": "7f6fa99d8399e13fcdcad1d7d747293bf4ddb24dc01ffd4e2596250ff9ae8ed8",
+    "side": "synthetic_flat",
+    "width": 100.0,
+    "height": 40.0,
+    "unit": "mm",
+    "forward_transform": {
+      "matrix": [
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ]
+    },
+    "inverse_transform": {
+      "matrix": [
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ]
+    },
+    "scale_evidence": "declared_synthetic_mm",
+    "evidence_level": "design_simulation",
+    "reviewer": "striplint_reference",
+    "timestamp": "2026-12-28T12:00:00Z",
+    "model_provenance": "manual_synthetic_fixture",
+    "notes": null
+  },
+  "geometry": {
+    "geometry_id": "strip-2x5-unrestricted",
+    "unit": "mm",
+    "oriented_outline": {
+      "points": [
+        {
+          "x": 0.0,
+          "y": 0.0
+        },
+        {
+          "x": 100.0,
+          "y": 0.0
+        },
+        {
+          "x": 100.0,
+          "y": 40.0
+        },
+        {
+          "x": 0.0,
+          "y": 40.0
+        }
+      ]
+    },
+    "grid_shape": {
+      "rows": 2,
+      "cols": 5
+    },
+    "cells": [
+      {
+        "cell_id": "A",
+        "row": 0,
+        "col": 0,
+        "polygon": {
+          "points": [
+            {
+              "x": 0.0,
+              "y": 0.0
+            },
+            {
+              "x": 20.0,
+              "y": 0.0
+            },
+            {
+              "x": 20.0,
+              "y": 20.0
+            },
+            {
+              "x": 0.0,
+              "y": 20.0
+            }
+          ]
+        },
+        "pocket_keep_out": {
+          "points": [
+            {
+              "x": 4.0,
+              "y": 4.0
+            },
+            {
+              "x": 16.0,
+              "y": 4.0
+            },
+            {
+              "x": 16.0,
+              "y": 16.0
+            },
+            {
+              "x": 4.0,
+              "y": 16.0
+            }
+          ]
+        },
+        "label": "A"
+      },
+      {
+        "cell_id": "B",
+        "row": 0,
+        "col": 1,
+        "polygon": {
+          "points": [
+            {
+              "x": 20.0,
+              "y": 0.0
+            },
+            {
+              "x": 40.0,
+              "y": 0.0
+            },
+            {
+              "x": 40.0,
+              "y": 20.0
+            },
+            {
+              "x": 20.0,
+              "y": 20.0
+            }
+          ]
+        },
+        "pocket_keep_out": {
+          "points": [
+            {
+              "x": 24.0,
+              "y": 4.0
+            },
+            {
+              "x": 36.0,
+              "y": 4.0
+            },
+            {
+              "x": 36.0,
+              "y": 16.0
+            },
+            {
+              "x": 24.0,
+              "y": 16.0
+            }
+          ]
+        },
+        "label": "B"
+      },
+      {
+        "cell_id": "C",
+        "row": 0,
+        "col": 2,
+        "polygon": {
+          "points": [
+            {
+              "x": 40.0,
+              "y": 0.0
+            },
+            {
+              "x": 60.0,
+              "y": 0.0
+            },
+            {
+              "x": 60.0,
+              "y": 20.0
+            },
+            {
+              "x": 40.0,
+              "y": 20.0
+            }
+          ]
+        },
+        "pocket_keep_out": {
+          "points": [
+            {
+              "x": 44.0,
+              "y": 4.0
+            },
+            {
+              "x": 56.0,
+              "y": 4.0
+            },
+            {
+              "x": 56.0,
+              "y": 16.0
+            },
+            {
+              "x": 44.0,
+              "y": 16.0
+            }
+          ]
+        },
+        "label": "C"
+      },
+      {
+        "cell_id": "D",
+        "row": 0,
+        "col": 3,
+        "polygon": {
+          "points": [
+            {
+              "x": 60.0,
+              "y": 0.0
+            },
+            {
+              "x": 80.0,
+              "y": 0.0
+            },
+            {
+              "x": 80.0,
+              "y": 20.0
+            },
+            {
+              "x": 60.0,
+              "y": 20.0
+            }
+          ]
+        },
+        "pocket_keep_out": {
+          "points": [
+            {
+              "x": 64.0,
+              "y": 4.0
+            },
+            {
+              "x": 76.0,
+              "y": 4.0
+            },
+            {
+              "x": 76.0,
+              "y": 16.0
+            },
+            {
+              "x": 64.0,
+              "y": 16.0
+            }
+          ]
+        },
+        "label": "D"
+      },
+      {
+        "cell_id": "E",
+        "row": 0,
+        "col": 4,
+        "polygon": {
+          "points": [
+            {
+              "x": 80.0,
+              "y": 0.0
+            },
+            {
+              "x": 100.0,
+              "y": 0.0
+            },
+            {
+              "x": 100.0,
+              "y": 20.0
+            },
+            {
+              "x": 80.0,
+              "y": 20.0
+            }
+          ]
+        },
+        "pocket_keep_out": {
+          "points": [
+            {
+              "x": 84.0,
+              "y": 4.0
+            },
+            {
+              "x": 96.0,
+              "y": 4.0
+            },
+            {
+              "x": 96.0,
+              "y": 16.0
+            },
+            {
+              "x": 84.0,
+              "y": 16.0
+            }
+          ]
+        },
+        "label": "E"
+      },
+      {
+        "cell_id": "F",
+        "row": 1,
+        "col": 0,
+        "polygon": {
+          "points": [
+            {
+              "x": 0.0,
+              "y": 20.0
+            },
+            {
+              "x": 20.0,
+              "y": 20.0
+            },
+            {
+              "x": 20.0,
+              "y": 40.0
+            },
+            {
+              "x": 0.0,
+              "y": 40.0
+            }
+          ]
+        },
+        "pocket_keep_out": {
+          "points": [
+            {
+              "x": 4.0,
+              "y": 24.0
+            },
+            {
+              "x": 16.0,
+              "y": 24.0
+            },
+            {
+              "x": 16.0,
+              "y": 36.0
+            },
+            {
+              "x": 4.0,
+              "y": 36.0
+            }
+          ]
+        },
+        "label": "F"
+      },
+      {
+        "cell_id": "G",
+        "row": 1,
+        "col": 1,
+        "polygon": {
+          "points": [
+            {
+              "x": 20.0,
+              "y": 20.0
+            },
+            {
+              "x": 40.0,
+              "y": 20.0
+            },
+            {
+              "x": 40.0,
+              "y": 40.0
+            },
+            {
+              "x": 20.0,
+              "y": 40.0
+            }
+          ]
+        },
+        "pocket_keep_out": {
+          "points": [
+            {
+              "x": 24.0,
+              "y": 24.0
+            },
+            {
+              "x": 36.0,
+              "y": 24.0
+            },
+            {
+              "x": 36.0,
+              "y": 36.0
+            },
+            {
+              "x": 24.0,
+              "y": 36.0
+            }
+          ]
+        },
+        "label": "G"
+      },
+      {
+        "cell_id": "H",
+        "row": 1,
+        "col": 2,
+        "polygon": {
+          "points": [
+            {
+              "x": 40.0,
+              "y": 20.0
+            },
+            {
+              "x": 60.0,
+              "y": 20.0
+            },
+            {
+              "x": 60.0,
+              "y": 40.0
+            },
+            {
+              "x": 40.0,
+              "y": 40.0
+            }
+          ]
+        },
+        "pocket_keep_out": {
+          "points": [
+            {
+              "x": 44.0,
+              "y": 24.0
+            },
+            {
+              "x": 56.0,
+              "y": 24.0
+            },
+            {
+              "x": 56.0,
+              "y": 36.0
+            },
+            {
+              "x": 44.0,
+              "y": 36.0
+            }
+          ]
+        },
+        "label": "H"
+      },
+      {
+        "cell_id": "I",
+        "row": 1,
+        "col": 3,
+        "polygon": {
+          "points": [
+            {
+              "x": 60.0,
+              "y": 20.0
+            },
+            {
+              "x": 80.0,
+              "y": 20.0
+            },
+            {
+              "x": 80.0,
+              "y": 40.0
+            },
+            {
+              "x": 60.0,
+              "y": 40.0
+            }
+          ]
+        },
+        "pocket_keep_out": {
+          "points": [
+            {
+              "x": 64.0,
+              "y": 24.0
+            },
+            {
+              "x": 76.0,
+              "y": 24.0
+            },
+            {
+              "x": 76.0,
+              "y": 36.0
+            },
+            {
+              "x": 64.0,
+              "y": 36.0
+            }
+          ]
+        },
+        "label": "I"
+      },
+      {
+        "cell_id": "J",
+        "row": 1,
+        "col": 4,
+        "polygon": {
+          "points": [
+            {
+              "x": 80.0,
+              "y": 20.0
+            },
+            {
+              "x": 100.0,
+              "y": 20.0
+            },
+            {
+              "x": 100.0,
+              "y": 40.0
+            },
+            {
+              "x": 80.0,
+              "y": 40.0
+            }
+          ]
+        },
+        "pocket_keep_out": {
+          "points": [
+            {
+              "x": 84.0,
+              "y": 24.0
+            },
+            {
+              "x": 96.0,
+              "y": 24.0
+            },
+            {
+              "x": 96.0,
+              "y": 36.0
+            },
+            {
+              "x": 84.0,
+              "y": 36.0
+            }
+          ]
+        },
+        "label": "J"
+      }
+    ],
+    "neighbor_pairs": [
+      [
+        "A",
+        "B"
+      ],
+      [
+        "B",
+        "C"
+      ],
+      [
+        "C",
+        "D"
+      ],
+      [
+        "D",
+        "E"
+      ],
+      [
+        "F",
+        "G"
+      ],
+      [
+        "G",
+        "H"
+      ],
+      [
+        "H",
+        "I"
+      ],
+      [
+        "I",
+        "J"
+      ],
+      [
+        "A",
+        "F"
+      ],
+      [
+        "B",
+        "G"
+      ],
+      [
+        "C",
+        "H"
+      ],
+      [
+        "D",
+        "I"
+      ],
+      [
+        "E",
+        "J"
+      ]
+    ],
+    "seam_polylines": [
+      {
+        "seam_id": "seam-A-B",
+        "cell_a": "A",
+        "cell_b": "B",
+        "points": [
+          {
+            "x": 20.0,
+            "y": 0.0
+          },
+          {
+            "x": 20.0,
+            "y": 20.0
+          }
+        ],
+        "allowed": true,
+        "exposed_access": true,
+        "kerf_width": 0.0,
+        "uncertainty_band": 0.0
+      },
+      {
+        "seam_id": "seam-B-C",
+        "cell_a": "B",
+        "cell_b": "C",
+        "points": [
+          {
+            "x": 40.0,
+            "y": 0.0
+          },
+          {
+            "x": 40.0,
+            "y": 20.0
+          }
+        ],
+        "allowed": true,
+        "exposed_access": true,
+        "kerf_width": 0.0,
+        "uncertainty_band": 0.0
+      },
+      {
+        "seam_id": "seam-C-D",
+        "cell_a": "C",
+        "cell_b": "D",
+        "points": [
+          {
+            "x": 60.0,
+            "y": 0.0
+          },
+          {
+            "x": 60.0,
+            "y": 20.0
+          }
+        ],
+        "allowed": true,
+        "exposed_access": true,
+        "kerf_width": 0.0,
+        "uncertainty_band": 0.0
+      },
+      {
+        "seam_id": "seam-D-E",
+        "cell_a": "D",
+        "cell_b": "E",
+        "points": [
+          {
+            "x": 80.0,
+            "y": 0.0
+          },
+          {
+            "x": 80.0,
+            "y": 20.0
+          }
+        ],
+        "allowed": true,
+        "exposed_access": true,
+        "kerf_width": 0.0,
+        "uncertainty_band": 0.0
+      },
+      {
+        "seam_id": "seam-F-G",
+        "cell_a": "F",
+        "cell_b": "G",
+        "points": [
+          {
+            "x": 20.0,
+            "y": 20.0
+          },
+          {
+            "x": 20.0,
+            "y": 40.0
+          }
+        ],
+        "allowed": true,
+        "exposed_access": true,
+        "kerf_width": 0.0,
+        "uncertainty_band": 0.0
+      },
+      {
+        "seam_id": "seam-G-H",
+        "cell_a": "G",
+        "cell_b": "H",
+        "points": [
+          {
+            "x": 40.0,
+            "y": 20.0
+          },
+          {
+            "x": 40.0,
+            "y": 40.0
+          }
+        ],
+        "allowed": true,
+        "exposed_access": true,
+        "kerf_width": 0.0,
+        "uncertainty_band": 0.0
+      },
+      {
+        "seam_id": "seam-H-I",
+        "cell_a": "H",
+        "cell_b": "I",
+        "points": [
+          {
+            "x": 60.0,
+            "y": 20.0
+          },
+          {
+            "x": 60.0,
+            "y": 40.0
+          }
+        ],
+        "allowed": true,
+        "exposed_access": true,
+        "kerf_width": 0.0,
+        "uncertainty_band": 0.0
+      },
+      {
+        "seam_id": "seam-I-J",
+        "cell_a": "I",
+        "cell_b": "J",
+        "points": [
+          {
+            "x": 80.0,
+            "y": 20.0
+          },
+          {
+            "x": 80.0,
+            "y": 40.0
+          }
+        ],
+        "allowed": true,
+        "exposed_access": true,
+        "kerf_width": 0.0,
+        "uncertainty_band": 0.0
+      },
+      {
+        "seam_id": "seam-A-F",
+        "cell_a": "A",
+        "cell_b": "F",
+        "points": [
+          {
+            "x": 0.0,
+            "y": 20.0
+          },
+          {
+            "x": 20.0,
+            "y": 20.0
+          }
+        ],
+        "allowed": true,
+        "exposed_access": true,
+        "kerf_width": 0.0,
+        "uncertainty_band": 0.0
+      },
+      {
+        "seam_id": "seam-B-G",
+        "cell_a": "B",
+        "cell_b": "G",
+        "points": [
+          {
+            "x": 20.0,
+            "y": 20.0
+          },
+          {
+            "x": 40.0,
+            "y": 20.0
+          }
+        ],
+        "allowed": true,
+        "exposed_access": true,
+        "kerf_width": 0.0,
+        "uncertainty_band": 0.0
+      },
+      {
+        "seam_id": "seam-C-H",
+        "cell_a": "C",
+        "cell_b": "H",
+        "points": [
+          {
+            "x": 40.0,
+            "y": 20.0
+          },
+          {
+            "x": 60.0,
+            "y": 20.0
+          }
+        ],
+        "allowed": true,
+        "exposed_access": true,
+        "kerf_width": 0.0,
+        "uncertainty_band": 0.0
+      },
+      {
+        "seam_id": "seam-D-I",
+        "cell_a": "D",
+        "cell_b": "I",
+        "points": [
+          {
+            "x": 60.0,
+            "y": 20.0
+          },
+          {
+            "x": 80.0,
+            "y": 20.0
+          }
+        ],
+        "allowed": true,
+        "exposed_access": true,
+        "kerf_width": 0.0,
+        "uncertainty_band": 0.0
+      },
+      {
+        "seam_id": "seam-E-J",
+        "cell_a": "E",
+        "cell_b": "J",
+        "points": [
+          {
+            "x": 80.0,
+            "y": 20.0
+          },
+          {
+            "x": 100.0,
+            "y": 20.0
+          }
+        ],
+        "allowed": true,
+        "exposed_access": true,
+        "kerf_width": 0.0,
+        "uncertainty_band": 0.0
+      }
+    ],
+    "path_policy": "unrestricted_shared_edge",
+    "default_loss_band": 0.0,
+    "pre_existing_edges": []
+  },
+  "instances": [
+    {
+      "instance_id": "inst-CG-C-name",
+      "type": "NAME",
+      "raw": "SYNTHAMOL",
+      "approved_value_ref": "SYNTHAMOL",
+      "semantic_group": "pkt-C",
+      "polygon": {
+        "points": [
+          {
+            "x": 42.0,
+            "y": 2.0
+          },
+          {
+            "x": 58.0,
+            "y": 2.0
+          },
+          {
+            "x": 58.0,
+            "y": 5.0
+          },
+          {
+            "x": 42.0,
+            "y": 5.0
+          }
+        ]
+      },
+      "raw_box_2d": null,
+      "view_id": "foil-1",
+      "layer": "registered_artwork",
+      "permission": "movable",
+      "crop_ref": null,
+      "observation_state": "visible",
+      "review_state": "confirmed",
+      "issue": null,
+      "reason": null,
+      "original_raw": null,
+      "cell_hint": "C"
+    },
+    {
+      "instance_id": "inst-CG-C-strength",
+      "type": "STRENGTH",
+      "raw": "500 mg",
+      "approved_value_ref": "500 mg",
+      "semantic_group": "pkt-C",
+      "polygon": {
+        "points": [
+          {
+            "x": 42.0,
+            "y": 6.0
+          },
+          {
+            "x": 58.0,
+            "y": 6.0
+          },
+          {
+            "x": 58.0,
+            "y": 9.0
+          },
+          {
+            "x": 42.0,
+            "y": 9.0
+          }
+        ]
+      },
+      "raw_box_2d": null,
+      "view_id": "foil-1",
+      "layer": "registered_artwork",
+      "permission": "movable",
+      "crop_ref": null,
+      "observation_state": "visible",
+      "review_state": "confirmed",
+      "issue": null,
+      "reason": null,
+      "original_raw": null,
+      "cell_hint": "C"
+    },
+    {
+      "instance_id": "inst-CG-C-batch",
+      "type": "BATCH",
+      "raw": "LOT SL2601",
+      "approved_value_ref": "LOT SL2601",
+      "semantic_group": "pkt-C",
+      "polygon": {
+        "points": [
+          {
+            "x": 42.0,
+            "y": 10.0
+          },
+          {
+            "x": 58.0,
+            "y": 10.0
+          },
+          {
+            "x": 58.0,
+            "y": 13.0
+          },
+          {
+            "x": 42.0,
+            "y": 13.0
+          }
+        ]
+      },
+      "raw_box_2d": null,
+      "view_id": "foil-1",
+      "layer": "variable_coder",
+      "permission": "movable",
+      "crop_ref": null,
+      "observation_state": "visible",
+      "review_state": "confirmed",
+      "issue": null,
+      "reason": null,
+      "original_raw": null,
+      "cell_hint": "C"
+    },
+    {
+      "instance_id": "inst-CG-C-expiry",
+      "type": "EXPIRY",
+      "raw": "EXP 12/2028",
+      "approved_value_ref": "EXP 12/2028",
+      "semantic_group": "pkt-C",
+      "polygon": {
+        "points": [
+          {
+            "x": 42.0,
+            "y": 14.0
+          },
+          {
+            "x": 58.0,
+            "y": 14.0
+          },
+          {
+            "x": 58.0,
+            "y": 17.0
+          },
+          {
+            "x": 42.0,
+            "y": 17.0
+          }
+        ]
+      },
+      "raw_box_2d": null,
+      "view_id": "foil-1",
+      "layer": "variable_coder",
+      "permission": "movable",
+      "crop_ref": null,
+      "observation_state": "visible",
+      "review_state": "confirmed",
+      "issue": null,
+      "reason": null,
+      "original_raw": null,
+      "cell_hint": "C"
+    },
+    {
+      "instance_id": "inst-CG-G-name",
+      "type": "NAME",
+      "raw": "SYNTHAMOL",
+      "approved_value_ref": "SYNTHAMOL",
+      "semantic_group": "pkt-G",
+      "polygon": {
+        "points": [
+          {
+            "x": 22.0,
+            "y": 22.0
+          },
+          {
+            "x": 38.0,
+            "y": 22.0
+          },
+          {
+            "x": 38.0,
+            "y": 25.0
+          },
+          {
+            "x": 22.0,
+            "y": 25.0
+          }
+        ]
+      },
+      "raw_box_2d": null,
+      "view_id": "foil-1",
+      "layer": "registered_artwork",
+      "permission": "movable",
+      "crop_ref": null,
+      "observation_state": "visible",
+      "review_state": "confirmed",
+      "issue": null,
+      "reason": null,
+      "original_raw": null,
+      "cell_hint": "G"
+    },
+    {
+      "instance_id": "inst-CG-G-strength",
+      "type": "STRENGTH",
+      "raw": "500 mg",
+      "approved_value_ref": "500 mg",
+      "semantic_group": "pkt-G",
+      "polygon": {
+        "points": [
+          {
+            "x": 22.0,
+            "y": 26.0
+          },
+          {
+            "x": 38.0,
+            "y": 26.0
+          },
+          {
+            "x": 38.0,
+            "y": 29.0
+          },
+          {
+            "x": 22.0,
+            "y": 29.0
+          }
+        ]
+      },
+      "raw_box_2d": null,
+      "view_id": "foil-1",
+      "layer": "registered_artwork",
+      "permission": "movable",
+      "crop_ref": null,
+      "observation_state": "visible",
+      "review_state": "confirmed",
+      "issue": null,
+      "reason": null,
+      "original_raw": null,
+      "cell_hint": "G"
+    },
+    {
+      "instance_id": "inst-CG-G-batch",
+      "type": "BATCH",
+      "raw": "LOT SL2601",
+      "approved_value_ref": "LOT SL2601",
+      "semantic_group": "pkt-G",
+      "polygon": {
+        "points": [
+          {
+            "x": 22.0,
+            "y": 30.0
+          },
+          {
+            "x": 38.0,
+            "y": 30.0
+          },
+          {
+            "x": 38.0,
+            "y": 33.0
+          },
+          {
+            "x": 22.0,
+            "y": 33.0
+          }
+        ]
+      },
+      "raw_box_2d": null,
+      "view_id": "foil-1",
+      "layer": "variable_coder",
+      "permission": "movable",
+      "crop_ref": null,
+      "observation_state": "visible",
+      "review_state": "confirmed",
+      "issue": null,
+      "reason": null,
+      "original_raw": null,
+      "cell_hint": "G"
+    },
+    {
+      "instance_id": "inst-CG-G-expiry",
+      "type": "EXPIRY",
+      "raw": "EXP 12/2028",
+      "approved_value_ref": "EXP 12/2028",
+      "semantic_group": "pkt-G",
+      "polygon": {
+        "points": [
+          {
+            "x": 22.0,
+            "y": 34.0
+          },
+          {
+            "x": 38.0,
+            "y": 34.0
+          },
+          {
+            "x": 38.0,
+            "y": 37.0
+          },
+          {
+            "x": 22.0,
+            "y": 37.0
+          }
+        ]
+      },
+      "raw_box_2d": null,
+      "view_id": "foil-1",
+      "layer": "variable_coder",
+      "permission": "movable",
+      "crop_ref": null,
+      "observation_state": "visible",
+      "review_state": "confirmed",
+      "issue": null,
+      "reason": null,
+      "original_raw": null,
+      "cell_hint": "G"
+    }
+  ],
+  "process_profile": {
+    "profile_id": "profile-2x5-cg",
+    "source": "StripLint Technical Report v3 synthetic benchmark (p. 14, 25-27)",
+    "unit": "mm",
+    "layer_offsets": [
+      {
+        "layer": "registered_artwork",
+        "relative_to": "tooling",
+        "dx_offsets": [
+          0.0
+        ],
+        "dy_offsets": [
+          0.0
+        ],
+        "unit": "mm"
+      },
+      {
+        "layer": "variable_coder",
+        "relative_to": "foil",
+        "dx_offsets": [
+          0.0
+        ],
+        "dy_offsets": [
+          0.0
+        ],
+        "unit": "mm"
+      }
+    ],
+    "printable_masks": {},
+    "reserved_fixtures": [],
+    "text_templates": [
+      {
+        "template_id": "tpl-packet-4field",
+        "fields": [
+          "NAME",
+          "STRENGTH",
+          "BATCH",
+          "EXPIRY"
+        ],
+        "layer": "registered_artwork",
+        "width": 16.0,
+        "height": 15.0,
+        "unit": "mm",
+        "allocated_area_mm2": 240.0,
+        "allowed_rotations_deg": [
+          0
+        ],
+        "mandatory_prefix": null
+      }
+    ],
+    "anchors": [
+      {
+        "anchor_id": "anchor-A",
+        "cell_id": "A",
+        "layer": "registered_artwork",
+        "polygon": {
+          "points": [
+            {
+              "x": 2.0,
+              "y": 2.0
+            },
+            {
+              "x": 18.0,
+              "y": 2.0
+            },
+            {
+              "x": 18.0,
+              "y": 18.0
+            },
+            {
+              "x": 2.0,
+              "y": 18.0
+            }
+          ]
+        },
+        "allowed_template_ids": [
+          "tpl-packet-4field"
+        ]
+      },
+      {
+        "anchor_id": "anchor-B",
+        "cell_id": "B",
+        "layer": "registered_artwork",
+        "polygon": {
+          "points": [
+            {
+              "x": 22.0,
+              "y": 2.0
+            },
+            {
+              "x": 38.0,
+              "y": 2.0
+            },
+            {
+              "x": 38.0,
+              "y": 18.0
+            },
+            {
+              "x": 22.0,
+              "y": 18.0
+            }
+          ]
+        },
+        "allowed_template_ids": [
+          "tpl-packet-4field"
+        ]
+      },
+      {
+        "anchor_id": "anchor-C",
+        "cell_id": "C",
+        "layer": "registered_artwork",
+        "polygon": {
+          "points": [
+            {
+              "x": 42.0,
+              "y": 2.0
+            },
+            {
+              "x": 58.0,
+              "y": 2.0
+            },
+            {
+              "x": 58.0,
+              "y": 18.0
+            },
+            {
+              "x": 42.0,
+              "y": 18.0
+            }
+          ]
+        },
+        "allowed_template_ids": [
+          "tpl-packet-4field"
+        ]
+      },
+      {
+        "anchor_id": "anchor-D",
+        "cell_id": "D",
+        "layer": "registered_artwork",
+        "polygon": {
+          "points": [
+            {
+              "x": 62.0,
+              "y": 2.0
+            },
+            {
+              "x": 78.0,
+              "y": 2.0
+            },
+            {
+              "x": 78.0,
+              "y": 18.0
+            },
+            {
+              "x": 62.0,
+              "y": 18.0
+            }
+          ]
+        },
+        "allowed_template_ids": [
+          "tpl-packet-4field"
+        ]
+      },
+      {
+        "anchor_id": "anchor-E",
+        "cell_id": "E",
+        "layer": "registered_artwork",
+        "polygon": {
+          "points": [
+            {
+              "x": 82.0,
+              "y": 2.0
+            },
+            {
+              "x": 98.0,
+              "y": 2.0
+            },
+            {
+              "x": 98.0,
+              "y": 18.0
+            },
+            {
+              "x": 82.0,
+              "y": 18.0
+            }
+          ]
+        },
+        "allowed_template_ids": [
+          "tpl-packet-4field"
+        ]
+      },
+      {
+        "anchor_id": "anchor-F",
+        "cell_id": "F",
+        "layer": "registered_artwork",
+        "polygon": {
+          "points": [
+            {
+              "x": 2.0,
+              "y": 22.0
+            },
+            {
+              "x": 18.0,
+              "y": 22.0
+            },
+            {
+              "x": 18.0,
+              "y": 38.0
+            },
+            {
+              "x": 2.0,
+              "y": 38.0
+            }
+          ]
+        },
+        "allowed_template_ids": [
+          "tpl-packet-4field"
+        ]
+      },
+      {
+        "anchor_id": "anchor-G",
+        "cell_id": "G",
+        "layer": "registered_artwork",
+        "polygon": {
+          "points": [
+            {
+              "x": 22.0,
+              "y": 22.0
+            },
+            {
+              "x": 38.0,
+              "y": 22.0
+            },
+            {
+              "x": 38.0,
+              "y": 38.0
+            },
+            {
+              "x": 22.0,
+              "y": 38.0
+            }
+          ]
+        },
+        "allowed_template_ids": [
+          "tpl-packet-4field"
+        ]
+      },
+      {
+        "anchor_id": "anchor-H",
+        "cell_id": "H",
+        "layer": "registered_artwork",
+        "polygon": {
+          "points": [
+            {
+              "x": 42.0,
+              "y": 22.0
+            },
+            {
+              "x": 58.0,
+              "y": 22.0
+            },
+            {
+              "x": 58.0,
+              "y": 38.0
+            },
+            {
+              "x": 42.0,
+              "y": 38.0
+            }
+          ]
+        },
+        "allowed_template_ids": [
+          "tpl-packet-4field"
+        ]
+      },
+      {
+        "anchor_id": "anchor-I",
+        "cell_id": "I",
+        "layer": "registered_artwork",
+        "polygon": {
+          "points": [
+            {
+              "x": 62.0,
+              "y": 22.0
+            },
+            {
+              "x": 78.0,
+              "y": 22.0
+            },
+            {
+              "x": 78.0,
+              "y": 38.0
+            },
+            {
+              "x": 62.0,
+              "y": 38.0
+            }
+          ]
+        },
+        "allowed_template_ids": [
+          "tpl-packet-4field"
+        ]
+      },
+      {
+        "anchor_id": "anchor-J",
+        "cell_id": "J",
+        "layer": "registered_artwork",
+        "polygon": {
+          "points": [
+            {
+              "x": 82.0,
+              "y": 22.0
+            },
+            {
+              "x": 98.0,
+              "y": 22.0
+            },
+            {
+              "x": 98.0,
+              "y": 38.0
+            },
+            {
+              "x": 82.0,
+              "y": 38.0
+            }
+          ]
+        },
+        "allowed_template_ids": [
+          "tpl-packet-4field"
+        ]
+      }
+    ],
+    "repetition_bounds": [
+      {
+        "field": "NAME",
+        "min_copies": 1,
+        "max_copies": 2
+      },
+      {
+        "field": "STRENGTH",
+        "min_copies": 1,
+        "max_copies": 2
+      },
+      {
+        "field": "BATCH",
+        "min_copies": 1,
+        "max_copies": 2
+      },
+      {
+        "field": "EXPIRY",
+        "min_copies": 1,
+        "max_copies": 2
+      }
+    ],
+    "clearance_um": 0,
+    "area_limits_mm2": {
+      "registered_artwork": 480.0
+    },
+    "repeat_pitch_mm": null
+  }
+}
