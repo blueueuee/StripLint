@@ -1,0 +1,105 @@
+"""Public deterministic engine entrypoints for StripLint (validation, audit, replay, CP-SAT, verifier)."""
+
+from backend.engine.audit import (
+    compute_design_delta,
+    compute_robustness_from_matrix,
+    compute_triage_queue,
+    run_audit,
+)
+from backend.engine.bounds import (
+    BipartiteSingletonBound,
+    SingletonCopyBound,
+    compute_bipartite_singleton_bound,
+    compute_scarcity_bound,
+    compute_singleton_copy_bound,
+)
+from backend.engine.containment import (
+    MasterContradictionError,
+    build_retained_polygon,
+    check_master_consistency,
+    evaluate_component,
+    evaluate_event,
+    realize_instances_for_scenario,
+)
+from backend.engine.replay import (
+    QuantitySequenceSummary,
+    evaluate_quantity_sequence,
+    replay_single_trace,
+    run_replay,
+)
+from backend.engine.solver import (
+    PacketCPSATResult,
+    PacketLimitRow,
+    exhaustive_2x5_packet_limits,
+    greedy_with_repair_packets,
+    run_budget,
+    run_optimize,
+    solve_minimum_packets_for_target,
+    solve_packet_cpsat,
+)
+from backend.engine.topology import (
+    CellGraph,
+    RejectedSelection,
+    SampledEvent,
+    SeparationEventSpec,
+    TopologyValidationError,
+    build_cell_graph,
+    enumerate_connected_events,
+    enumerate_connected_events_bitmask,
+    enumerate_rectangular_events,
+    evaluate_custom_selection,
+    filter_connected_stock,
+    route_execution_mode,
+    sample_events_stratified,
+)
+from backend.engine.validate import validate_design
+from backend.engine.verifier import (
+    VerificationDiscrepancyError,
+    verify_candidate_independently,
+)
+
+__all__ = [
+    "BipartiteSingletonBound",
+    "CellGraph",
+    "MasterContradictionError",
+    "PacketCPSATResult",
+    "PacketLimitRow",
+    "QuantitySequenceSummary",
+    "RejectedSelection",
+    "SampledEvent",
+    "SeparationEventSpec",
+    "SingletonCopyBound",
+    "TopologyValidationError",
+    "VerificationDiscrepancyError",
+    "build_cell_graph",
+    "build_retained_polygon",
+    "check_master_consistency",
+    "compute_bipartite_singleton_bound",
+    "compute_design_delta",
+    "compute_robustness_from_matrix",
+    "compute_scarcity_bound",
+    "compute_singleton_copy_bound",
+    "compute_triage_queue",
+    "enumerate_connected_events",
+    "enumerate_connected_events_bitmask",
+    "enumerate_rectangular_events",
+    "evaluate_component",
+    "evaluate_custom_selection",
+    "evaluate_event",
+    "evaluate_quantity_sequence",
+    "exhaustive_2x5_packet_limits",
+    "filter_connected_stock",
+    "greedy_with_repair_packets",
+    "realize_instances_for_scenario",
+    "replay_single_trace",
+    "route_execution_mode",
+    "run_audit",
+    "run_budget",
+    "run_optimize",
+    "run_replay",
+    "sample_events_stratified",
+    "solve_minimum_packets_for_target",
+    "solve_packet_cpsat",
+    "validate_design",
+    "verify_candidate_independently",
+]
