@@ -14,11 +14,15 @@ from pathlib import Path
 import numpy as np
 import pytest
 from PIL import Image
+from shapely.geometry import GeometryCollection, MultiPolygon
+from shapely.geometry import Point as ShapelyPoint
 from shapely.geometry import Polygon as ShapelyPolygon
 
+from backend.vision.errors import VisualTestError
 from backend.vision.synthetic import (
     _bounds_to_safe_box_2d,
     render_masked_fragment,
+    render_retained_geometry_fragment,
     render_synthetic_strip,
 )
 from backend.vision.types import SyntheticCondition
@@ -620,3 +624,235 @@ def test_manifest_image_digest_matches_sha256() -> None:
         )
         expected = hashlib.sha256(res.image_bytes).hexdigest()
         assert res.manifest.image_digest == expected
+
+
+# ---------------------------------------------------------------------------
+# CP4B — Complex Retained-Geometry Masking (Anti-Leakage)
+# ---------------------------------------------------------------------------
+def _mm_rect_sp(x0: float, y0: float, x1: float, y1: float) -> ShapelyPolygon:
+    return ShapelyPolygon([(x0, y0), (x1, y0), (x1, y1), (x0, y1)])
+
+
+def test_retained_geometry_hides_removed_text_completely() -> None:
+    snap = build_canonical_2x5_design("CG")
+    neutral = (232, 235, 238)
+    dpi = 150
+    # Retain cell C only (x=[40..60], y=[0..20] mm); cell G (x=[20..40], y=[20..40]) removed
+    retained = _mm_rect_sp(40.0, 0.0, 60.0, 20.0)
+    png_bytes, fwd, inv, size = render_retained_geometry_fragment(
+        snap, retained, dpi=dpi, condition="clean", seed=42, neutral_bg=neutral
+    )
+    assert {"tEXt", "iTXt", "zTXt", "eXIf"}.isdisjoint(_parse_png_chunk_types(png_bytes))
+    full = render_synthetic_strip(snap, condition="clean", seed=42, dpi=dpi)
+    assert size == (full.manifest.width_px, full.manifest.height_px)
+    assert np.allclose(
+        np.asarray(inv.matrix).reshape(3, 3) @ np.asarray(fwd.matrix).reshape(3, 3), np.eye(3)
+    )
+
+    with (
+        Image.open(io.BytesIO(png_bytes)) as frag_img,
+        Image.open(io.BytesIO(full.image_bytes)) as full_img,
+    ):
+        assert frag_img.size == full_img.size
+        frag_arr = np.asarray(frag_img)
+        full_arr = np.asarray(full_img)
+
+    # Every pixel strictly outside retained cell C is exact neutral_bg
+    px_per_mm = dpi / 25.4
+    rx0, ry0 = round(40.0 * px_per_mm) + 2, round(0.0 * px_per_mm) + 2
+    rx1, ry1 = round(60.0 * px_per_mm) - 2, round(20.0 * px_per_mm) - 2
+    # Entire bottom row (contains cell G text) must be strictly neutral_bg
+    bot_y = round(20.0 * px_per_mm) + 2
+    assert np.all(frag_arr[bot_y:, :, :] == np.array(neutral, dtype=np.uint8))
+    # Interior of retained cell C matches unmasked render identically
+    assert np.array_equal(frag_arr[ry0:ry1, rx0:rx1], full_arr[ry0:ry1, rx0:rx1])
+
+
+def test_retained_geometry_punches_interior_holes_to_neutral_bg() -> None:
+    snap = build_canonical_2x5_design("CG")
+    neutral = (232, 235, 238)
+    dpi = 180
+    # Whole strip with a hole directly over cell C's text region (x=[42..58], y=[2..17] mm)
+    hole = [(42.0, 2.0), (58.0, 2.0), (58.0, 17.0), (42.0, 17.0)]
+    retained = ShapelyPolygon([(0.0, 0.0), (100.0, 0.0), (100.0, 40.0), (0.0, 40.0)], holes=[hole])
+    png_bytes, _, _, _ = render_retained_geometry_fragment(
+        snap, retained, dpi=dpi, condition="clean", seed=42, neutral_bg=neutral
+    )
+    px_per_mm = dpi / 25.4
+    hx0, hy0 = round(42.0 * px_per_mm) + 2, round(2.0 * px_per_mm) + 2
+    hx1, hy1 = round(58.0 * px_per_mm) - 2, round(17.0 * px_per_mm) - 2
+    with Image.open(io.BytesIO(png_bytes)) as img:
+        arr = np.asarray(img)
+    assert np.all(arr[hy0:hy1, hx0:hx1] == np.array(neutral, dtype=np.uint8))
+    # Cell G (outside the hole) still renders dark ink text
+    gx0, gy0 = round(22.0 * px_per_mm), round(22.0 * px_per_mm)
+    gx1, gy1 = round(38.0 * px_per_mm), round(38.0 * px_per_mm)
+    assert int(arr[gy0:gy1, gx0:gx1].min()) < 100
+
+
+def test_retained_geometry_multipolygon_and_collection_preserve_regions_hide_gap() -> None:
+    snap = build_canonical_2x5_design("CG")
+    neutral = (232, 235, 238)
+    dpi = 150
+    cell_a = _mm_rect_sp(0.0, 0.0, 20.0, 20.0)
+    cell_c = _mm_rect_sp(40.0, 0.0, 60.0, 20.0)
+    # Include a non-polygonal Point inside GeometryCollection to verify ignored cleanly
+    retained = GeometryCollection([MultiPolygon([cell_a, cell_c]), ShapelyPoint(30.0, 10.0)])
+    png_bytes, _, _, _ = render_retained_geometry_fragment(
+        snap, retained, dpi=dpi, condition="clean", seed=42, neutral_bg=neutral
+    )
+    px_per_mm = dpi / 25.4
+    with Image.open(io.BytesIO(png_bytes)) as img:
+        arr = np.asarray(img)
+    # Gap (cell B: x=[20..40], y=[0..20]) is strictly neutral_bg
+    bx0, bx1 = round(20.0 * px_per_mm) + 2, round(40.0 * px_per_mm) - 2
+    by1 = round(20.0 * px_per_mm) - 2
+    assert np.all(arr[2:by1, bx0:bx1] == np.array(neutral, dtype=np.uint8))
+    # Cell C retains dark ink text
+    cx0, cx1 = round(42.0 * px_per_mm), round(58.0 * px_per_mm)
+    assert int(arr[2:by1, cx0:cx1].min()) < 100
+
+
+def test_retained_geometry_empty_polygon_returns_solid_neutral_canvas() -> None:
+    snap = build_canonical_2x5_design("CG")
+    neutral = (232, 235, 238)
+    dpi = 150
+    full = render_synthetic_strip(snap, condition="clean", seed=42, dpi=dpi)
+    png_bytes, _, _, size = render_retained_geometry_fragment(
+        snap, ShapelyPolygon(), dpi=dpi, condition="clean", seed=42, neutral_bg=neutral
+    )
+    assert size == (full.manifest.width_px, full.manifest.height_px)
+    with Image.open(io.BytesIO(png_bytes)) as img:
+        assert img.size == size
+        arr = np.asarray(img)
+    assert np.all(arr == np.array(neutral, dtype=np.uint8))
+
+
+@pytest.mark.parametrize("condition", ("blur", "glare"))
+def test_retained_geometry_no_bleed_under_blur_and_glare(condition: SyntheticCondition) -> None:
+    snap = build_canonical_2x5_design("CG")
+    neutral = (232, 235, 238)
+    dpi = 150
+    # Retain only cell C; adjacent cell G right below seam y=20 mm must never bleed upward
+    retained = _mm_rect_sp(40.0, 0.0, 60.0, 20.0)
+    png_bytes, _, _, _ = render_retained_geometry_fragment(
+        snap, retained, dpi=dpi, condition=condition, seed=42, neutral_bg=neutral
+    )
+    px_per_mm = dpi / 25.4
+    seam_y = round(20.0 * px_per_mm)
+    with Image.open(io.BytesIO(png_bytes)) as img:
+        arr = np.asarray(img)
+    # Entire excluded bottom strip stays strictly exact neutral_bg
+    assert np.all(arr[seam_y + 2 :, :, :] == np.array(neutral, dtype=np.uint8))
+    # Left excluded region (cells A, B) stays strictly exact neutral_bg
+    left_x = round(40.0 * px_per_mm) - 2
+    assert np.all(arr[:, :left_x, :] == np.array(neutral, dtype=np.uint8))
+
+
+def test_retained_geometry_physical_scale_never_stretched() -> None:
+    snap = build_canonical_2x5_design("CG")
+    dpi = 200
+    full = render_synthetic_strip(snap, condition="clean", seed=42, dpi=dpi)
+    tiny_retained = _mm_rect_sp(45.0, 2.0, 55.0, 8.0)  # tiny 10x6 mm slice
+    png_bytes, _, _, size = render_retained_geometry_fragment(
+        snap, tiny_retained, dpi=dpi, condition="clean", seed=42
+    )
+    assert size == (round(100.0 * dpi / 25.4), round(40.0 * dpi / 25.4))
+    assert size == (full.manifest.width_px, full.manifest.height_px)
+    with Image.open(io.BytesIO(png_bytes)) as img:
+        assert img.size == size
+
+
+@pytest.mark.parametrize("condition", ("rotation", "perspective"))
+def test_retained_geometry_mask_alignment_under_warp(condition: SyntheticCondition) -> None:
+    snap = build_canonical_2x5_design("CG")
+    neutral = (232, 235, 238)
+    dpi = 150
+    retained = _mm_rect_sp(40.0, 0.0, 60.0, 20.0)
+    full = render_synthetic_strip(snap, condition=condition, seed=17, dpi=dpi)
+    png_bytes, fwd, _, size = render_retained_geometry_fragment(
+        snap, retained, dpi=dpi, condition=condition, seed=17, neutral_bg=neutral
+    )
+    assert size == (full.manifest.width_px, full.manifest.height_px)
+    px_per_mm = dpi / 25.4
+    # Transformed center of excluded cell G must be exact neutral_bg
+    gx, gy = _apply_h(fwd, 30.0 * px_per_mm, 30.0 * px_per_mm)
+    # Transformed center of retained cell C must match full render's foreground region
+    cx, cy = _apply_h(fwd, 50.0 * px_per_mm, 10.0 * px_per_mm)
+    with (
+        Image.open(io.BytesIO(png_bytes)) as frag_img,
+        Image.open(io.BytesIO(full.image_bytes)) as full_img,
+    ):
+        frag_arr = np.asarray(frag_img)
+        full_arr = np.asarray(full_img)
+    assert tuple(int(v) for v in frag_arr[int(gy), int(gx)]) == neutral
+    # Sample a small interior patch far from edges — matches unmasked warp
+    assert np.allclose(
+        frag_arr[int(cy) - 4 : int(cy) + 4, int(cx) - 4 : int(cx) + 4].astype(np.float32),
+        full_arr[int(cy) - 4 : int(cy) + 4, int(cx) - 4 : int(cx) + 4].astype(np.float32),
+        atol=2.0,
+    )
+
+
+def test_retained_geometry_excludes_cutting_loss_band() -> None:
+    snap = build_canonical_2x5_design("CG")
+    neutral = (232, 235, 238)
+    dpi = 200
+    # Two adjacent cells C and D separated by a 2.0 mm cutting loss band (x=[59..61] mm)
+    left = _mm_rect_sp(40.0, 0.0, 59.0, 20.0)
+    right = _mm_rect_sp(61.0, 0.0, 80.0, 20.0)
+    retained = MultiPolygon([left, right])
+    png_bytes, _, _, _ = render_retained_geometry_fragment(
+        snap, retained, dpi=dpi, condition="clean", seed=42, neutral_bg=neutral
+    )
+    px_per_mm = dpi / 25.4
+    band_x0 = round(59.0 * px_per_mm) + 1
+    band_x1 = round(61.0 * px_per_mm) - 1
+    with Image.open(io.BytesIO(png_bytes)) as img:
+        arr = np.asarray(img)
+    assert band_x1 > band_x0
+    assert np.all(arr[:, band_x0:band_x1, :] == np.array(neutral, dtype=np.uint8))
+
+
+@pytest.mark.parametrize("bad_unit", ("px", "normalized"))
+def test_retained_geometry_rejects_uncalibrated_units(bad_unit: str) -> None:
+    snap = build_canonical_2x5_design("CG")
+    bad_geom = snap.geometry.model_copy(update={"unit": bad_unit})
+    bad_snap = snap.model_copy(update={"geometry": bad_geom})
+    with pytest.raises(VisualTestError, match="mm|um"):
+        render_retained_geometry_fragment(bad_snap, _mm_rect_sp(0.0, 0.0, 20.0, 20.0), dpi=300)
+
+
+def test_retained_geometry_multipolygon_island_inside_hole_preserved() -> None:
+    snap = build_canonical_2x5_design("CG")
+    neutral = (232, 235, 238)
+    dpi = 180
+    # Outer strip with a hole covering cell C (x=[38..62], y=[0..22] mm), plus an island
+    # placed INSIDE that hole over cell C's text (x=[42..58], y=[2..17] mm).
+    # Put island FIRST so naive sequential fillPoly would erase it when punching the hole.
+    hole = [(38.0, 0.0), (62.0, 0.0), (62.0, 22.0), (38.0, 22.0)]
+    outer_with_hole = ShapelyPolygon(
+        [(0.0, 0.0), (100.0, 0.0), (100.0, 40.0), (0.0, 40.0)],
+        holes=[hole],
+    )
+    island = _mm_rect_sp(42.0, 2.0, 58.0, 17.0)
+    retained = MultiPolygon([island, outer_with_hole])
+
+    png_bytes, _, _, _ = render_retained_geometry_fragment(
+        snap, retained, dpi=dpi, condition="clean", seed=42, neutral_bg=neutral
+    )
+    px_per_mm = dpi / 25.4
+    with Image.open(io.BytesIO(png_bytes)) as img:
+        arr = np.asarray(img)
+
+    # Island pixels over cell C text MUST be preserved (contains dark ink, non-neutral)
+    ix0, iy0 = round(42.0 * px_per_mm) + 2, round(2.0 * px_per_mm) + 2
+    ix1, iy1 = round(58.0 * px_per_mm) - 2, round(17.0 * px_per_mm) - 2
+    island_crop = arr[iy0:iy1, ix0:ix1]
+    assert int(island_crop.min()) < 100
+    assert not np.all(island_crop == np.array(neutral, dtype=np.uint8))
+
+    # Surrounding hole moat (x=[39..41], y=[4..16] mm) MUST be strictly neutral_bg
+    mx0, mx1 = round(39.0 * px_per_mm), round(41.0 * px_per_mm)
+    my0, my1 = round(4.0 * px_per_mm), round(16.0 * px_per_mm)
+    assert np.all(arr[my0:my1, mx0:mx1] == np.array(neutral, dtype=np.uint8))

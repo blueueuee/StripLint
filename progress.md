@@ -3,7 +3,7 @@
 > Checkpoint file for **Shanmukh, Kesav, and Pratham**. Update this after every milestone so teammates and fresh agent sessions (after `/compact`) always know the current state.
 
 ## Current Phase
-**CP0 + Engine (`main` `d7c91a3`) + CP2 Vision (`9002af2`) integrated on `feat/gemini-perception` → Ready for CP4 Blind Visual Evaluation**
+**CP0 + Engine (`d7c91a3`) + CP2 Vision (`9002af2`) + CP4 Blind Visual Evaluation integrated & verified on `feat/gemini-perception` → Ready for Kesav's FastAPI wiring & Cloud Run deploy**
 
 ## Completed
 - [x] Connected `c:\Projects\StripLint` to `https://github.com/prathamrevanna-arch/StripLint.git` (`main`).
@@ -26,14 +26,20 @@
   - **Offline verification & independent Carbon review:** First Carbon audit flagged 18 defects (`C1–C3`, `R1–R6.3`, `O1–O2`), all fixed with TDD regression tests. Second Carbon hardening audit returned `APPROVE` (0 Critical, 0 Required). `282/282` vision tests + `24/24` CP0 schema tests (`306/306` total), `ruff check` & `ruff format --check` clean on all 21 files.
   - **Live Gemini smoke & offline re-scoring (4/4 initial synthetic calls):** `gemini-helium` and `gemini-4-neon` verified via `google-genai 3.12.0` Interactions API (`store=False`, zero tools, `automatic_continuation=False`, `retry_options.attempts=1`). Re-scoring prior verbatim `gemini-helium` outputs (exact SHA-256 match, 0 new calls) against glyph GT at primary `IoU=0.50`: `CG` clean `slot F1=0.000` → **`glyph F1=1.000, exact=1.000, e2e=1.000, mean_iou=0.8287`**; `CG` glare `slot F1=0.250` → **`glyph F1=1.000, exact=1.000, e2e=1.000, mean_iou=0.7700`**. (Call 2 & Call 4 raw Neon box arrays were not persisted verbatim; marked unavailable for re-scoring.)
   - **Still pending for team CP2:** Kesav wiring `backend/api/` `POST /extract` to `backend.vision.service.extract` and end-to-end HTTP testing.
+- [x] **CP4 Engine-Backed Blind Visual Evaluation Complete & Verified (`feat/gemini-perception`, Pratham):**
+  - Integrated `origin/main` (`d7c91a3`, Shanmukh's engine) via merge commit `3e51a47` (preserving both `progress.md` logs, zero conflicts in `shared/schemas/` or `backend/engine/`).
+  - Implemented `backend/vision/engine_adapter.py` (`ResolvedFragmentSpec`, `resolve_events_for_visual_test` delegating directly to `backend.engine`), CP4B `render_retained_geometry_fragment` in `backend/vision/synthetic.py` (Polygon holes, `MultiPolygon` islands, `GeometryCollection`, empty geometry, strict pre-mask anti-leakage order before warp/blur/glare, `mm`/`um`-only unit gate), and `backend/vision/blind_eval.py` (zero-leakage blind prompts, `preflight_visual_test`, separated `score_blind_trial`, `VisualTestService`, `run_paired_visual_test`, async `visual_test`).
+  - **Independent Carbon CP4 audit & fixes:** Flagged `C1`, `R1–R4`, `O1`; all 6 fixed with TDD regression tests and re-verified `APPROVE` (`346/346` vision tests, `0` warnings).
+  - **Bounded live verification (6/6 new synthetic calls):** Call 1 public `extract()` `CG` clean → `glyph @0.50 F1=1.000, exact=1.000, e2e=1.000, mean_iou=0.9313` (`slot F1=0.000`); Calls 2–5 paired blind `CG` vs `CGJ` on `evt-DEIJ` → `3` `complete_exact_localized` + `1` `incomplete_missing_or_partial` (100% engine/recognition agreement); Call 6 `3.0 mm` loss-band `CG` `out-C` → `incomplete_correct_full_value` (inner ink legible while cut loss band breached margin; geometric credit withheld). All 9 demo artifacts saved to gitignored `tmp/demo_artifacts/`.
+  - **Still pending for team CP4:** Kesav wiring `backend/api/` `POST /visual-test` to `backend.vision.blind_eval.visual_test` and Cloud Run deployment.
 
 ## Next Steps
-- [ ] **Kesav:** Wire `validate_design`, `run_audit`, `run_replay`, `run_optimize`, and `run_budget` (`backend/engine/`) plus `backend.vision.service.extract` (`backend/vision/`) into `backend/api/` (**CP1**, **CP2 HTTP**, **CP3**).
-- [ ] **Pratham (`feat/gemini-perception`):** Implement **CP4** engine-backed blind visual evaluation (`POST /visual-test` vision subsystem + paired comparison + retained-geometry masking).
+- [ ] **Kesav:** Wire `validate_design`, `run_audit`, `run_replay`, `run_optimize`, and `run_budget` (`backend/engine/`) plus `backend.vision.service.extract` and `backend.vision.blind_eval.visual_test` (`backend/vision/`) into `backend/api/` (**CP1**, **CP2 HTTP**, **CP3**, **CP4 HTTP**) and deploy Cloud Run container.
+- [ ] **Pratham (optional follow-up):** Add a real-photo observational blind-eval arm only after the team approves an additive `shared/schemas/` contract update.
 
 ## Integration Checkpoints
 - [x] **CP0:** `shared/schemas/` + mock fixtures + TS types frozen and verified.
 - [ ] **CP1:** `POST /audit` live with Shanmukh's engine (`44 / 274 / 90` + `CG/CGJ/BEG` verified). *(Engine merged into `main` `d7c91a3`; awaiting Kesav `backend/api/` wiring.)*
-- [ ] **CP2:** `POST /extract` live with Pratham's `gemini-helium → validate → gemini-4-neon` pipeline. *(Vision subsystem committed & pushed `9002af2`, offline & live smoke verified; awaiting Kesav `backend/api/` integration.)*
+- [ ] **CP2:** `POST /extract` live with Pratham's `gemini-helium → validate → gemini-4-neon` pipeline. *(Vision subsystem committed & pushed `9002af2`, offline & live verified; awaiting Kesav `backend/api/` integration.)*
 - [ ] **CP3:** `POST /optimize`, `POST /budget`, `POST /replay` wired end-to-end.
-- [ ] **CP4:** Independent verifier + `POST /visual-test` + export bundle + Cloud Run deploy.
+- [ ] **CP4:** Independent verifier + `POST /visual-test` + export bundle + Cloud Run deploy. *(Engine-backed blind visual evaluation implemented, Carbon-reviewed, offline & live verified; awaiting Kesav `POST /visual-test` HTTP wiring & Cloud Run deploy.)*

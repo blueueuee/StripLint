@@ -12,6 +12,7 @@ import argparse
 import hashlib
 import io
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -21,6 +22,7 @@ from PIL import Image, ImageDraw, ImageFont
 from shapely.geometry import Polygon as ShapelyPolygon
 from shapely.geometry.base import BaseGeometry
 
+from backend.vision.errors import VisualTestError
 from backend.vision.types import (
     ImageMimeType,
     SyntheticCondition,
@@ -923,6 +925,177 @@ def render_masked_fragment(
         out = np.asarray(composited, dtype=np.uint8)
 
     return _encode_image_bytes(out, mime_type="image/png")
+
+
+def _rasterize_retained_mask(retained_geometry: BaseGeometry, spec: _ScaleSpec) -> np.ndarray:
+    """Rasterize any Shapely geometry (with holes, MultiPolygon, GeometryCollection) to 0/255 mask."""
+    mask = np.zeros((spec.clean_height_px, spec.clean_width_px), dtype=np.uint8)
+
+    def _to_pts(coords: Sequence[tuple[float, ...]]) -> np.ndarray:
+        return np.array(
+            [
+                [round(cx), round(cy)]
+                for cx, cy in (spec.to_clean_px(float(c[0]), float(c[1])) for c in coords)
+            ],
+            dtype=np.int32,
+        )
+
+    def _draw_geom(geom: BaseGeometry) -> None:
+        if geom.is_empty:
+            return
+        if geom.geom_type == "Polygon":
+            poly_mask = np.zeros_like(mask)
+            ext_pts = _to_pts(list(geom.exterior.coords))
+            if len(ext_pts) >= 3:
+                cv2.fillPoly(poly_mask, [ext_pts], 255, lineType=cv2.LINE_8)
+            for interior in geom.interiors:
+                hole_pts = _to_pts(list(interior.coords))
+                if len(hole_pts) >= 3:
+                    cv2.fillPoly(poly_mask, [hole_pts], 0, lineType=cv2.LINE_8)
+            np.maximum(mask, poly_mask, out=mask)
+        elif geom.geom_type in ("MultiPolygon", "GeometryCollection"):
+            for sub in geom.geoms:
+                _draw_geom(sub)
+
+    _draw_geom(retained_geometry)
+    return mask
+
+
+def render_retained_geometry_fragment(
+    snapshot: DesignSnapshot,
+    retained_geometry: BaseGeometry,
+    *,
+    realized_instances: Sequence[Instance] | None = None,
+    dpi: int = 300,
+    condition: SyntheticCondition = "clean",
+    seed: int = 42,
+    neutral_bg: tuple[int, int, int] = DEFAULT_NEUTRAL_BG,
+) -> tuple[bytes, Transform2D, Transform2D, tuple[int, int]]:
+    """Render a physically scaled fragment masked strictly to ``retained_geometry``.
+
+    Anti-leakage pipeline order:
+      1. Validate physical unit (``mm`` or ``um`` only) and positive ``dpi``.
+      2. Render clean canvas using ``realized_instances`` when provided (never stretched).
+      3. Pre-mask clean pixels outside ``retained_geometry`` (and inside all holes)
+         to ``neutral_bg`` *before* warping, blurring, or applying glare so removed
+         text can never bleed into retained regions via interpolation or filter kernels.
+      4. Warp both pre-masked image and binary mask (``INTER_NEAREST``) by ``h_fwd``.
+      5. Apply optical stress after warping and re-apply the warped binary mask so
+         excluded regions remain strictly exact ``neutral_bg``.
+    """
+    if snapshot.geometry.unit not in ("mm", "um"):
+        raise VisualTestError(
+            "Physical DPI rendering requires unit 'mm' or 'um'; "
+            "uncalibrated coordinates cannot be converted to physical pixels."
+        )
+    if dpi <= 0:
+        raise VisualTestError(f"dpi must be positive, got {dpi}")
+
+    rng = np.random.default_rng(seed)
+    spec = _compute_scale_spec(snapshot, dpi)
+    effective_snapshot = (
+        snapshot.model_copy(update={"instances": list(realized_instances)})
+        if realized_instances is not None
+        else snapshot
+    )
+    clean_img, rendered_records, _ = _render_clean_canvas(effective_snapshot, spec)
+    clean_arr = np.asarray(clean_img, dtype=np.uint8)
+    clean_mask = _rasterize_retained_mask(retained_geometry, spec)
+
+    # Pre-mask BEFORE any warp/blur/glare so removed pixels are destroyed immediately
+    clean_bg = np.full_like(clean_arr, neutral_bg, dtype=np.uint8)
+    premasked_arr = np.where(clean_mask[..., None] > 0, clean_arr, clean_bg)
+
+    h_fwd = np.eye(3, dtype=np.float64)
+    out_w, out_h = spec.clean_width_px, spec.clean_height_px
+    warped_arr = premasked_arr
+    warped_mask = clean_mask
+
+    if condition == "rotation":
+        angle_deg = float(rng.choice([-1, 1]) * rng.uniform(6.0, 18.0))
+        h_fwd, out_w, out_h = _build_rotation_homography(
+            spec.clean_width_px, spec.clean_height_px, angle_deg
+        )
+        warped_arr = cv2.warpPerspective(
+            premasked_arr,
+            h_fwd,
+            (out_w, out_h),
+            flags=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=neutral_bg,
+        )
+        warped_mask = cv2.warpPerspective(
+            clean_mask,
+            h_fwd,
+            (out_w, out_h),
+            flags=cv2.INTER_NEAREST,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=0,
+        )
+    elif condition == "perspective":
+        h_fwd, out_w, out_h, _ = _build_perspective_homography(
+            spec.clean_width_px, spec.clean_height_px, rng
+        )
+        warped_arr = cv2.warpPerspective(
+            premasked_arr,
+            h_fwd,
+            (out_w, out_h),
+            flags=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=neutral_bg,
+        )
+        warped_mask = cv2.warpPerspective(
+            clean_mask,
+            h_fwd,
+            (out_w, out_h),
+            flags=cv2.INTER_NEAREST,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=0,
+        )
+    elif condition == "combined":
+        h_fwd, out_w, out_h, _, _ = _build_combined_homography(
+            spec.clean_width_px, spec.clean_height_px, rng
+        )
+        warped_arr = cv2.warpPerspective(
+            premasked_arr,
+            h_fwd,
+            (out_w, out_h),
+            flags=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=neutral_bg,
+        )
+        warped_mask = cv2.warpPerspective(
+            clean_mask,
+            h_fwd,
+            (out_w, out_h),
+            flags=cv2.INTER_NEAREST,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=0,
+        )
+    elif condition not in ("clean", "glare", "blur", "partial_occlusion"):
+        raise ValueError(f"Unsupported synthetic condition: {condition!r}")
+
+    out_bg = np.full((out_h, out_w, 3), neutral_bg, dtype=np.uint8)
+    warped_arr = np.where(warped_mask[..., None] > 0, warped_arr, out_bg)
+
+    if condition == "glare":
+        stressed_arr, _, _ = _apply_glare(warped_arr, rng)
+    elif condition == "blur":
+        stressed_arr, _, _ = _apply_blur(warped_arr, rng, dpi=dpi)
+    elif condition == "combined":
+        glared, _, _ = _apply_glare(warped_arr, rng)
+        stressed_arr, _, _ = _apply_blur(glared, rng, dpi=dpi, sigma_low=1.0, sigma_high=2.0)
+    elif condition == "partial_occlusion":
+        pre_polys = [_apply_homography(h_fwd, rec.clean_poly) for rec in rendered_records]
+        stressed_arr, _, _ = _apply_partial_occlusion(warped_arr, pre_polys, rng)
+    else:
+        stressed_arr = warped_arr
+
+    # Re-apply binary mask strictly at the end so zero glare/blur/shadow leaks out
+    final_arr = np.where(warped_mask[..., None] > 0, stressed_arr, out_bg)
+    h_inv = _normalize_homography(np.linalg.inv(h_fwd))
+    png_bytes = _encode_image_bytes(final_arr, mime_type="image/png")
+    return png_bytes, _mat_to_transform(h_fwd), _mat_to_transform(h_inv), (out_w, out_h)
 
 
 def _build_cli_parser() -> argparse.ArgumentParser:

@@ -11,8 +11,15 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from shared.schemas.api import VisualTestRequest, VisualTestResponse
+from shared.schemas.enums import (
+    ComponentRole,
+    ComponentStatus,
+    FieldType,
+    VisualRecognitionOutcome,
+)
 from shared.schemas.geometry import Box2D, Polygon2D, Transform2D
-from shared.schemas.models import Instance
+from shared.schemas.models import Instance, JointScenario, ProcessProfile
 
 ImageMimeType = Literal["image/jpeg", "image/png"]
 PassKind = Literal["first_pass", "neon_retry", "targeted_crop"]
@@ -382,3 +389,141 @@ class DualLocalizationReport(BaseModel):
     slot_report: AggregateEvalReport
     glyph_report: AggregateEvalReport
     sensitivity_by_threshold: dict[str, dict[str, float | None]] = Field(default_factory=dict)
+
+
+# ---------------------------------------------------------------------------
+# CP4 — Engine-Backed Blind Visual Fragment Evaluation
+# ---------------------------------------------------------------------------
+class EngineVisualContext(BaseModel):
+    """Caller-supplied process/scenario parameters supplementing frozen ``VisualTestRequest``."""
+
+    model_config = ConfigDict(frozen=True)
+
+    process_profile: ProcessProfile | None = None
+    scenario: JointScenario = Field(
+        default_factory=lambda: JointScenario(scenario_id="nominal", is_nominal=True)
+    )
+    required_fields: list[FieldType] = Field(default_factory=lambda: list(FieldType), min_length=1)
+    outer_trim_mm: float = Field(default=0.0, ge=0.0)
+    position_uncertainty_mm: float = Field(default=0.0, ge=0.0)
+    mandatory_prefixes: dict[FieldType, str] = Field(default_factory=dict)
+    require_paired_name_strength: bool = False
+    max_cells_enumerate: int = Field(default=15, ge=1)
+    max_events_enumerate: int = Field(default=5000, ge=1)
+    custom_selections: dict[str, list[str]] | None = None
+    allow_nominal_illustrative: bool = True
+
+
+class VisualTestLimits(BaseModel):
+    """Preflight safety and resource caps preventing unbounded blind-test calls."""
+
+    model_config = ConfigDict(frozen=True)
+
+    max_events: int = Field(default=25, ge=1)
+    max_fragments: int = Field(default=60, ge=1)
+    max_trials: int = Field(default=120, ge=1)
+    max_live_calls: int = Field(default=20, ge=0)
+    max_dpi: int = Field(default=600, ge=72)
+    max_width: int = Field(default=6000, ge=64)
+    max_height: int = Field(default=6000, ge=64)
+    max_pixels: int = Field(default=24_000_000, ge=4096)
+    timeout_s: float = Field(default=45.0, gt=0.0, le=300.0)
+    allowed_models: tuple[str, ...] = ("gemini-helium", "gemini-4-neon")
+
+
+class PreflightVisualPlan(BaseModel):
+    """Dry-run resource estimate produced before any fragment rendering or model calls."""
+
+    model_config = ConfigDict(frozen=True)
+
+    event_count: int = Field(ge=0)
+    fragment_count: int = Field(ge=0)
+    condition_count: int = Field(ge=0)
+    trial_count: int = Field(ge=0)
+    planned_model_calls: int = Field(ge=0)
+    within_limits: bool
+    exceeded_reasons: list[str] = Field(default_factory=list)
+
+
+class BlindFieldObservation(BaseModel):
+    """Untrusted model output for one visible packaging field in an isolated fragment."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    type: str
+    raw: str | None = None
+    observation_state: str = "visible"
+    box_2d: list[float]
+    issue: str | None = None
+
+
+class RawBlindRecognitionPayload(BaseModel):
+    """Top-level structured JSON response from the isolated blind-recognition model."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    observations: list[BlindFieldObservation] = Field(default_factory=list)
+    issues: list[str] = Field(default_factory=list)
+
+
+MatrixBucket = Literal[
+    "complete_exact_localized",
+    "complete_wrong_or_abstained",
+    "incomplete_correct_full_value",
+    "incomplete_missing_or_partial",
+    "geometry_unknown_excluded",
+    "operational_error",
+]
+
+
+class DetailedVisualTrialMetrics(BaseModel):
+    """Extended evaluator-side record keeping geometry, recognition, and errors separate."""
+
+    model_config = ConfigDict(frozen=True)
+
+    trial_id: str
+    arm_label: str = "single"
+    component_id: str
+    event_id: str
+    piece_role: ComponentRole
+    condition: str
+    geometry_status: ComponentStatus
+    geometry_complete: bool | None
+    recognition_outcome: VisualRecognitionOutcome
+    strict_verbatim_match: bool
+    normalized_match: bool
+    localized_in_retained: bool
+    unsupported_complete_assertion: bool
+    operational_error_kind: str | None = None
+    matrix_bucket: MatrixBucket
+    model_calls_used: int = Field(default=0, ge=0)
+    latency_s: float = Field(default=0.0, ge=0.0)
+    usage: TokenUsage = Field(default_factory=TokenUsage)
+    human_legibility_measured: Literal[False] = False
+
+
+class PairedVisualArm(BaseModel):
+    """One arm of a paired original-vs-redesigned blind visual evaluation."""
+
+    model_config = ConfigDict(frozen=True)
+
+    arm_label: str = Field(min_length=1)
+    request: VisualTestRequest
+    context: EngineVisualContext | None = None
+
+
+class PairedVisualTestResult(BaseModel):
+    """Blinded paired evaluation results with private attribution separated from inference."""
+
+    model_config = ConfigDict(frozen=True)
+
+    arm_a_label: str
+    arm_b_label: str
+    arm_a_response: VisualTestResponse
+    arm_b_response: VisualTestResponse
+    detailed_trials: list[DetailedVisualTrialMetrics] = Field(default_factory=list)
+    combined_matrix_counts: dict[str, int] = Field(default_factory=dict)
+    total_model_calls: int = Field(default=0, ge=0)
+    frozen_settings: dict[str, str | int | float | list[str]] = Field(default_factory=dict)
+    randomized_trial_order: list[str] = Field(default_factory=list)
+    notes: list[str] = Field(default_factory=list)
