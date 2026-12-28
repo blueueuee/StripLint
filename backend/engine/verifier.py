@@ -1,0 +1,276 @@
+from __future__ import annotations
+
+from collections import defaultdict
+from collections.abc import Sequence
+
+from shapely.geometry import Polygon
+from shapely.ops import unary_union
+
+from backend.engine.audit import _PieceEvaluatorCache, _summarize_population, _validate_plan_inputs
+from backend.engine.containment import (
+    _is_covered,
+    _poly_to_shapely,
+    check_master_consistency,
+    realize_instances_for_scenario,
+)
+from backend.engine.topology import (
+    SeparationEventSpec,
+    enumerate_connected_events,
+    enumerate_rectangular_events,
+    route_execution_mode,
+)
+from shared.schemas import (
+    AuditPlan,
+    ExecutionMode,
+    Instance,
+    LayerType,
+    PlacementPermission,
+    PopulationProfile,
+    ProcessProfile,
+    ReviewState,
+    StripGeometry,
+    TextTemplate,
+)
+
+
+class VerificationDiscrepancyError(ValueError):
+    """Raised when independent verification detects any constraint violation or score discrepancy."""
+
+
+def _match_template_for_group(
+    group_id: str | None,
+    layer: LayerType,
+    group_fields: frozenset[str],
+    templates: Sequence[TextTemplate],
+) -> TextTemplate | None:
+    if group_id:
+        for tpl in templates:
+            if tpl.layer == layer and tpl.template_id in group_id:
+                return tpl
+    for tpl in templates:
+        if tpl.layer == layer and frozenset(f.value for f in tpl.fields) == group_fields:
+            return tpl
+    for tpl in templates:
+        if tpl.layer == layer and group_fields.issubset({f.value for f in tpl.fields}):
+            return tpl
+    return None
+
+
+def verify_candidate_independently(
+    geometry: StripGeometry,
+    selected_instances: Sequence[Instance],
+    process_profile: ProcessProfile,
+    plan: AuditPlan,
+    *,
+    claimed_outgoing_successes: int | None = None,
+    claimed_joint_successes: int | None = None,
+    baseline_instances: Sequence[Instance] | None = None,
+    events: Sequence[SeparationEventSpec] | None = None,
+) -> None:
+    """Rebuild footprints and verify counts, masks, anchors, collisions, areas, floors, and scores independently.
+
+    Never reuses the CP-SAT solver's coverage matrix or precomputed incidence structures (Report pp. 16, 22).
+    """
+    _validate_plan_inputs(plan)
+    check_master_consistency(selected_instances)
+    active = [i for i in selected_instances if i.review_state != ReviewState.REJECTED]
+
+    # 1. Verify all LOCKED baseline instances remain untouched
+    if baseline_instances is not None:
+        active_by_id = {i.instance_id: i for i in active}
+        for b_inst in baseline_instances:
+            if b_inst.review_state == ReviewState.REJECTED:
+                continue
+            if b_inst.permission == PlacementPermission.LOCKED:
+                cand_inst = active_by_id.get(b_inst.instance_id)
+                if cand_inst is None or cand_inst.polygon != b_inst.polygon or cand_inst.raw != b_inst.raw:
+                    raise VerificationDiscrepancyError(
+                        f"Missing or modified locked baseline instance: {b_inst.instance_id!r}"
+                    )
+
+    # 2. Verify repetition copy bounds per required field
+    bounds_by_field = {rb.field: rb for rb in process_profile.repetition_bounds}
+    for ftype in plan.required_fields:
+        cnt = sum(1 for i in active if i.type == ftype)
+        rb = bounds_by_field.get(ftype)
+        if rb is not None and not (rb.min_copies <= cnt <= rb.max_copies):
+            raise VerificationDiscrepancyError(
+                f"Field {ftype.value} copy count {cnt} violates permitted copies [{rb.min_copies}, {rb.max_copies}]"
+            )
+
+    # 3. Verify movable instances sit inside an approved AnchorSite when anchors are declared
+    if process_profile.anchors:
+        anchors_by_layer: dict[LayerType, list[Polygon]] = defaultdict(list)
+        for anc in process_profile.anchors:
+            anchors_by_layer[anc.layer].append(_poly_to_shapely(anc.polygon))
+        for inst in active:
+            if inst.permission == PlacementPermission.LOCKED:
+                continue
+            layer_anchors = anchors_by_layer.get(inst.layer, [])
+            if layer_anchors:
+                ipoly = _poly_to_shapely(inst.polygon)
+                if not any(_is_covered(ap, ipoly) for ap in layer_anchors):
+                    raise VerificationDiscrepancyError(
+                        f"Movable instance {inst.instance_id!r} lies outside all approved AnchorSites on layer {inst.layer.value}"
+                    )
+
+    # 4. Verify printable_masks, reserved fixtures, and pairwise non-overlap across ALL joint scenarios
+    clearance_mm = process_profile.clearance_um / 1000.0
+    reserved_polys = [_poly_to_shapely(rf) for rf in process_profile.reserved_fixtures]
+    mask_unions: dict[str, object] = {
+        lk: unary_union([_poly_to_shapely(mp) for mp in mps])
+        for lk, mps in process_profile.printable_masks.items()
+        if mps
+    }
+
+    for u in plan.joint_scenarios:
+        realized = realize_instances_for_scenario(
+            active, geometry, u, repeat_pitch_mm=process_profile.repeat_pitch_mm
+        )
+        by_layer: dict[LayerType, list[tuple[Instance, Polygon]]] = defaultdict(list)
+        for inst in realized:
+            poly = _poly_to_shapely(inst.polygon)
+
+            # Printable mask check (for non-locked objects when mask is declared for their layer)
+            if inst.permission != PlacementPermission.LOCKED and inst.layer.value in mask_unions:
+                mask_geom = mask_unions[inst.layer.value]
+                if not _is_covered(mask_geom, poly):  # type: ignore[arg-type]
+                    raise VerificationDiscrepancyError(
+                        f"Instance {inst.instance_id!r} violates printable_masks on layer {inst.layer.value} "
+                        f"in scenario {u.scenario_id!r}"
+                    )
+
+            for r_poly in reserved_polys:
+                if poly.intersection(r_poly).area > 1e-9 or (
+                    clearance_mm > 0 and poly.distance(r_poly) < clearance_mm - 1e-9
+                ):
+                    raise VerificationDiscrepancyError(
+                        f"Instance {inst.instance_id!r} collides with reserved fixture in scenario {u.scenario_id!r}"
+                    )
+            by_layer[inst.layer].append((inst, poly))
+
+        for layer, items in by_layer.items():
+            for idx_a in range(len(items)):
+                inst_a, poly_a = items[idx_a]
+                for idx_b in range(idx_a + 1, len(items)):
+                    inst_b, poly_b = items[idx_b]
+                    same_packet = (
+                        inst_a.semantic_group is not None
+                        and inst_a.semantic_group == inst_b.semantic_group
+                        and inst_a.type != inst_b.type
+                    )
+                    if same_packet:
+                        continue
+                    overlap = poly_a.intersection(poly_b).area
+                    too_close = clearance_mm > 0 and poly_a.distance(poly_b) < clearance_mm - 1e-9
+                    if overlap > 1e-9 or too_close:
+                        raise VerificationDiscrepancyError(
+                            f"Placement overlap/conflict on layer {layer.value} between "
+                            f"{inst_a.instance_id!r} and {inst_b.instance_id!r} in scenario {u.scenario_id!r}"
+                        )
+
+    # 5. Verify per-layer allocated template area against area_limits_mm2 (multi-template safe, zero cross-layer pooling)
+    if process_profile.area_limits_mm2:
+        grouped_movable: dict[tuple[LayerType, str], list[Instance]] = defaultdict(list)
+        for inst in active:
+            if inst.permission == PlacementPermission.LOCKED:
+                continue
+            gkey = inst.semantic_group or f"single:{inst.instance_id}"
+            grouped_movable[(inst.layer, gkey)].append(inst)
+
+        area_used: dict[str, float] = defaultdict(float)
+        for (layer, gkey), members in grouped_movable.items():
+            field_names = frozenset(m.type.value for m in members)
+            grp_arg = None if gkey.startswith("single:") else gkey
+            matched = _match_template_for_group(grp_arg, layer, field_names, process_profile.text_templates)
+            if matched is not None:
+                area_used[layer.value] += matched.allocated_area_mm2
+            else:
+                area_used[layer.value] += sum(_poly_to_shapely(m.polygon).area for m in members)
+
+        for l_key, limit_mm2 in process_profile.area_limits_mm2.items():
+            if area_used.get(l_key, 0.0) > limit_mm2 + 1e-6:
+                raise VerificationDiscrepancyError(
+                    f"Layer {l_key!r} area {area_used[l_key]:.2f} mm^2 exceeds limit {limit_mm2:.2f} mm^2"
+                )
+
+    # 6. Independently recompute event outcomes & verify claimed scores + baseline floor protections
+    needs_event_eval = (
+        claimed_outgoing_successes is not None
+        or claimed_joint_successes is not None
+        or baseline_instances is not None
+    )
+    if needs_event_eval:
+        if events is not None:
+            ev_list = list(events)
+        else:
+            mode = route_execution_mode(geometry, plan.execution_mode, plan.limits)
+            if mode == ExecutionMode.RECTANGULAR:
+                ev_list = enumerate_rectangular_events(geometry)
+            else:
+                cap = plan.limits.max_events_interactive if mode in (ExecutionMode.SAMPLED, ExecutionMode.STREAMED) else None
+                ev_list = enumerate_connected_events(geometry, max_events=cap)
+
+        weights = [plan.event_weights.get(e.event_id, 1.0) for e in ev_list]
+        cand_cache = _PieceEvaluatorCache(
+            geometry=geometry,
+            instances=active,
+            scenarios=plan.joint_scenarios,
+            required_fields=plan.required_fields,
+            process_profile=process_profile,
+        )
+        cand_sum, cand_out, cand_joint, _ = _summarize_population(
+            PopulationProfile.ALL_CONNECTED, ev_list, weights, plan.joint_scenarios, cand_cache
+        )
+        if claimed_outgoing_successes is not None and cand_sum.outgoing_successes != claimed_outgoing_successes:
+            raise VerificationDiscrepancyError(
+                f"Independent outgoing count {cand_sum.outgoing_successes} != claimed {claimed_outgoing_successes}"
+            )
+        if claimed_joint_successes is not None and cand_sum.joint_successes != claimed_joint_successes:
+            raise VerificationDiscrepancyError(
+                f"Independent joint count {cand_sum.joint_successes} != claimed {claimed_joint_successes}"
+            )
+
+        if baseline_instances is not None:
+            base_cache = _PieceEvaluatorCache(
+                geometry=geometry,
+                instances=baseline_instances,
+                scenarios=plan.joint_scenarios,
+                required_fields=plan.required_fields,
+                process_profile=process_profile,
+            )
+            base_sum, base_out, base_joint, _ = _summarize_population(
+                PopulationProfile.ALL_CONNECTED, ev_list, weights, plan.joint_scenarios, base_cache
+            )
+            floors = plan.baseline_floors
+            if floors.protect_outgoing_overall and cand_sum.outgoing_successes < base_sum.outgoing_successes:
+                raise VerificationDiscrepancyError(
+                    f"Baseline floor violated: outgoing {cand_sum.outgoing_successes} < {base_sum.outgoing_successes}"
+                )
+            if (
+                floors.protect_singletons
+                and base_sum.singleton_total
+                and (cand_sum.singleton_successes or 0) < (base_sum.singleton_successes or 0)
+            ):
+                raise VerificationDiscrepancyError(
+                    f"Baseline floor violated: singletons {cand_sum.singleton_successes} < {base_sum.singleton_successes}"
+                )
+            if (
+                floors.protect_pairs
+                and base_sum.pair_total
+                and (cand_sum.pair_successes or 0) < (base_sum.pair_successes or 0)
+            ):
+                raise VerificationDiscrepancyError(
+                    f"Baseline floor violated: pairs {cand_sum.pair_successes} < {base_sum.pair_successes}"
+                )
+            if floors.protect_joint and cand_sum.joint_successes < base_sum.joint_successes:
+                raise VerificationDiscrepancyError(
+                    f"Baseline floor violated: joint {cand_sum.joint_successes} < {base_sum.joint_successes}"
+                )
+            if floors.pin_prior_successes:
+                lost_o = [eid for eid, ok in base_out.items() if ok and not cand_out.get(eid, False)]
+                lost_j = [eid for eid, ok in base_joint.items() if ok and not cand_joint.get(eid, False)]
+                if lost_o or lost_j:
+                    raise VerificationDiscrepancyError(
+                        f"Baseline floor violated: pinned successes lost ({len(lost_o)} outgoing, {len(lost_j)} joint)"
+                    )
