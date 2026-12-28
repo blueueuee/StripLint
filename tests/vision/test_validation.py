@@ -1167,6 +1167,81 @@ def test_stage3_r2_cutoff_plus_shadow_classifies_as_edge_clip_not_glare() -> Non
     )
 
 
+def test_stage3c_7b_approved_value_ref_conflict_checked_across_partial_and_unreadable() -> None:
+    insts = [
+        Instance(
+            instance_id="n1",
+            type=FieldType.NAME,
+            raw="SYNTHAMOL",
+            approved_value_ref="SYNTHAMOL",
+            observation_state=ObservationState.VISIBLE,
+            polygon=_rect_poly(2, 2, 18, 5),
+        ),
+        Instance(
+            instance_id="n2",
+            type=FieldType.NAME,
+            raw="SYNTH",
+            approved_value_ref="IBUPROFEN",
+            observation_state=ObservationState.PARTIAL,
+            polygon=_rect_poly(22, 2, 28, 5),
+        ),
+    ]
+    c_fields, blockers, _notes = _analyze_field_consistency(insts)
+    assert "NAME" in c_fields
+    assert any("approved_value_ref" in b for b in blockers)
+
+    unreadable_insts = [
+        insts[0],
+        Instance(
+            instance_id="n3",
+            type=FieldType.NAME,
+            raw=None,
+            approved_value_ref="OTHER_DRUG",
+            observation_state=ObservationState.UNREADABLE,
+            polygon=_rect_poly(22, 2, 28, 5),
+        ),
+    ]
+    c_fields2, blockers2, _notes2 = _analyze_field_consistency(unreadable_insts)
+    assert "NAME" in c_fields2
+    assert len(blockers2) >= 1
+
+
+@pytest.mark.parametrize(
+    ("name_a", "name_b", "should_block"),
+    [
+        ("Levothyroxine Sodium Tablets IP 50 mcg", "Levothyroxine Sodium Tablets IP 50 mg", True),
+        ("SampleMed Tablets IP 1 g", "SampleMed Tablets IP 1 mg", True),
+        ("SampleSyrup IP 5 ml", "SampleSyrup IP 5 l", True),
+        ("SampleMed Tablets IP 500 mcg", "SampleMed Tablets IP 500 µg", False),
+        ("SampleMed Tablets IP 1 g", "SampleMed Tablets IP 1 gm", False),
+    ],
+)
+def test_stage3c_7c_name_dose_unit_mismatch_hard_blocks(
+    name_a: str, name_b: str, should_block: bool
+) -> None:
+    insts = [
+        Instance(
+            instance_id="d1",
+            type=FieldType.NAME,
+            raw=name_a,
+            polygon=_rect_poly(2, 2, 18, 5),
+        ),
+        Instance(
+            instance_id="d2",
+            type=FieldType.NAME,
+            raw=name_b,
+            polygon=_rect_poly(22, 2, 38, 5),
+        ),
+    ]
+    c_fields, blockers, _notes = _analyze_field_consistency(insts)
+    if should_block:
+        assert "NAME" in c_fields
+        assert len(blockers) >= 1
+    else:
+        assert c_fields == []
+        assert blockers == []
+
+
 def test_visible_instance_with_glare_issue_surfaces_issue_message() -> None:
     payload = RawExtractionPayload(
         instances=[

@@ -25,7 +25,7 @@ from shapely.ops import unary_union
 
 from backend.vision.errors import CoordinateMappingError, RectificationError
 from backend.vision.types import ImageMimeType, RectificationResult, ViewTransformSpec
-from shared.schemas.enums import ReviewState
+from shared.schemas.enums import ObservationState, ReviewState
 from shared.schemas.geometry import (
     Box2D,
     CellGeometry,
@@ -799,6 +799,27 @@ def apply_reviewer_instance_edits(
 
         if "raw" in patch and "review_state" not in patch:
             updates["review_state"] = ReviewState.EDITED
+
+        target_obs = updates.get("observation_state", inst.observation_state)
+        if "observation_state" in patch and target_obs in (
+            ObservationState.UNREADABLE,
+            ObservationState.ABSENT,
+        ):
+            if "raw" in patch and patch["raw"] is not None:
+                raise ValueError(
+                    f"Edited instance {inst.instance_id!r} cannot carry non-null raw text "
+                    f"under observation_state={target_obs.value}"
+                )
+            if "raw" not in patch:
+                updates["raw"] = None
+        elif (
+            "raw" in patch
+            and isinstance(patch["raw"], str)
+            and patch["raw"].strip()
+            and "observation_state" not in patch
+            and inst.observation_state in (ObservationState.UNREADABLE, ObservationState.ABSENT)
+        ):
+            updates["observation_state"] = ObservationState.VISIBLE
 
         try:
             updated.append(inst.model_copy(update=updates))

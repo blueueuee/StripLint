@@ -259,6 +259,24 @@ _SUBSTANCE_STOPWORDS: frozenset[str] = frozenset(
 )
 _DIGIT_TOKEN_RE = re.compile(r"\d+(?:\.\d+)?")
 _ALPHA_TOKEN_RE = re.compile(r"[^\W\d_]+")
+_NAME_DOSE_UNIT_RE = re.compile(
+    r"(?<![A-Za-z0-9])(\d+(?:\.\d+)?)\s*(mg|mcg|µg|μg|ug|gm|g|kg|ml|l|iu|%)(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+_CANONICAL_UNIT_MAP: dict[str, str] = {
+    "mg": "mg",
+    "mcg": "mcg",
+    "µg": "mcg",
+    "μg": "mcg",
+    "ug": "mcg",
+    "g": "g",
+    "gm": "g",
+    "kg": "kg",
+    "ml": "ml",
+    "l": "l",
+    "iu": "iu",
+    "%": "%",
+}
 _EXPLICIT_CUTOFF_TERMS: tuple[str, ...] = (
     "cut off",
     "cutoff",
@@ -310,6 +328,16 @@ def _extract_numeric_tokens(text: str) -> set[str]:
     return set(_DIGIT_TOKEN_RE.findall(ascii_digits))
 
 
+def _extract_dose_unit_pairs(norm_text: str) -> set[tuple[str, str]]:
+    """Extract ``(number, canonical_strength_unit)`` pairs inside ``NAME`` text."""
+    ascii_digits = "".join(str(unicodedata.digit(ch)) if ch.isdecimal() else ch for ch in norm_text)
+    pairs: set[tuple[str, str]] = set()
+    for num_raw, unit_raw in _NAME_DOSE_UNIT_RE.findall(ascii_digits):
+        unit = _CANONICAL_UNIT_MAP.get(unit_raw.lower(), unit_raw.lower())
+        pairs.add((num_raw, unit))
+    return pairs
+
+
 def _active_substance_tokens(norm_text: str) -> set[str]:
     """Extract non-stopword alphabetic active-substance tokens for generic comparison."""
     return {
@@ -358,11 +386,14 @@ def _analyze_field_consistency(
         and inst.observation_state == ObservationState.VISIBLE
     ]
 
-    # 1. Explicit approved_value_ref conflict check (aligned with containment.py)
+    # 1. Explicit approved_value_ref conflict check across ALL non-REJECTED instances
+    # (including PARTIAL/UNREADABLE), aligned with containment.py.
     approved_by_field: dict[FieldType, dict[str, list[str]]] = defaultdict(
         lambda: defaultdict(list)
     )
-    for inst in active:
+    for inst in instances:
+        if inst.review_state == ReviewState.REJECTED:
+            continue
         if inst.approved_value_ref and inst.approved_value_ref.strip():
             key = inst.approved_value_ref.strip()
             approved_by_field[inst.type][key].append(inst.instance_id)
@@ -434,7 +465,19 @@ def _analyze_field_consistency(
                 norm_a = bucket_items[i][0]
                 norm_b = bucket_items[j][0]
 
-                # 1. Numeric compatibility across ALL pairs (same-script, cross-script, brand/generic)
+                # 1. Numeric and dose-unit compatibility across ALL pairs
+                # (same-script, cross-script, brand/generic).
+                doses_a = _extract_dose_unit_pairs(norm_a)
+                doses_b = _extract_dose_unit_pairs(norm_b)
+                if (
+                    doses_a
+                    and doses_b
+                    and not doses_a.issubset(doses_b)
+                    and not doses_b.issubset(doses_a)
+                ):
+                    hard_conflict = True
+                    continue
+
                 nums_a = _extract_numeric_tokens(norm_a)
                 nums_b = _extract_numeric_tokens(norm_b)
                 if (

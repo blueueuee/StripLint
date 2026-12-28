@@ -735,3 +735,47 @@ class TestReviewerAssistedGeometry:
                 {"inst-missing": {"raw": "X"}},
                 reviewer="qa_engineer",
             )
+
+    def test_stage3c_7d_reviewer_edits_keep_raw_and_observation_state_consistent(self) -> None:
+        rev = _make_photo_revision(width=1000.0, height=500.0)
+        unreadable = Instance(
+            instance_id="u1",
+            type=FieldType.BATCH,
+            raw=None,
+            polygon=_rect_poly(100.0, 100.0, 300.0, 150.0),
+            observation_state=ObservationState.UNREADABLE,
+            review_state=ReviewState.UNREVIEWED,
+        )
+        # Patching non-empty raw without explicit observation_state promotes to VISIBLE
+        _r1, ed1 = apply_reviewer_instance_edits(
+            rev, [unreadable], {"u1": {"raw": "LOT SL2601"}}, reviewer="alice"
+        )
+        assert ed1[0].raw == "LOT SL2601"
+        assert ed1[0].observation_state == ObservationState.VISIBLE
+
+        # Patching observation_state to UNREADABLE without raw clears raw=None
+        visible = ed1[0]
+        _r2, ed2 = apply_reviewer_instance_edits(
+            rev,
+            [visible],
+            {"u1": {"observation_state": ObservationState.UNREADABLE}},
+            reviewer="alice",
+        )
+        assert ed2[0].raw is None
+        assert ed2[0].observation_state == ObservationState.UNREADABLE
+
+        # Explicitly supplying non-null raw WITH UNREADABLE/ABSENT raises ValueError
+        with pytest.raises(ValueError, match="unreadable|absent"):
+            apply_reviewer_instance_edits(
+                rev,
+                [visible],
+                {"u1": {"raw": "LOT 99", "observation_state": ObservationState.UNREADABLE}},
+                reviewer="alice",
+            )
+        with pytest.raises(ValueError, match="unreadable|absent"):
+            apply_reviewer_instance_edits(
+                rev,
+                [visible],
+                {"u1": {"raw": "LOT 99", "observation_state": ObservationState.ABSENT}},
+                reviewer="alice",
+            )

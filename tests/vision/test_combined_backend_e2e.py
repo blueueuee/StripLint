@@ -41,6 +41,7 @@ from backend.engine.topology import (
     enumerate_connected_events_bitmask,
     enumerate_rectangular_events,
     filter_connected_stock,
+    route_execution_mode,
 )
 from backend.engine.validate import validate_design
 from backend.engine.verifier import VerificationDiscrepancyError, verify_candidate_independently
@@ -85,6 +86,7 @@ from shared.schemas.enums import (
     ComponentRole,
     ComponentStatus,
     EvidenceLevel,
+    ExecutionMode,
     FieldOutcomeState,
     FieldType,
     LayerType,
@@ -97,9 +99,9 @@ from shared.schemas.enums import (
     VisualRecognitionOutcome,
     allowed_operations,
 )
-from shared.schemas.fixtures.builder import build_canonical_2x5_design
+from shared.schemas.fixtures.builder import build_canonical_2x5_design, build_grid_geometry
 from shared.schemas.geometry import CellGeometry, Point2D, Polygon2D
-from shared.schemas.models import AuditPlan, Instance, JointScenario
+from shared.schemas.models import AuditPlan, Instance, JointScenario, WorkloadLimits
 
 
 def _rect(x0: float, y0: float, x1: float, y1: float) -> Polygon2D:
@@ -809,3 +811,190 @@ class TestCombinedBackend20StepE2E:
         )
         assert comp_unrev.status == ComponentStatus.UNRESOLVED_UNKNOWN
         assert comp_unrev.field_outcomes[0].state == FieldOutcomeState.UNKNOWN
+
+    def test_two_partial_occurrences_cannot_combine_even_when_confirmed(self) -> None:
+        cg = build_canonical_2x5_design("CG")
+        # Two complementary PARTIAL halves of EXPIRY ("EXP 12/" + "2028") with CONFIRMED
+        # identity + approved_value_ref MUST NEVER combine to earn PRESERVED credit!
+        partial_left = Instance(
+            instance_id="inst-partial-left",
+            type=FieldType.EXPIRY,
+            raw="EXP 12/",
+            approved_value_ref="EXP 12/2028",
+            polygon=_rect(42.0, 14.0, 50.0, 17.0),
+            layer=LayerType.VARIABLE_CODER,
+            observation_state=ObservationState.PARTIAL,
+            review_state=ReviewState.CONFIRMED,
+        )
+        partial_right = Instance(
+            instance_id="inst-partial-right",
+            type=FieldType.EXPIRY,
+            raw="2028",
+            approved_value_ref="EXP 12/2028",
+            polygon=_rect(50.5, 14.0, 58.0, 17.0),
+            layer=LayerType.VARIABLE_CODER,
+            observation_state=ObservationState.PARTIAL,
+            review_state=ReviewState.CONFIRMED,
+        )
+        cell_c = ShapelyPolygon([(40.0, 0.0), (60.0, 0.0), (60.0, 20.0), (40.0, 20.0)])
+        comp = evaluate_component(
+            component_id="out-C-partials",
+            cell_ids=["C"],
+            retained_poly=cell_c,
+            unclipped_poly=cell_c,
+            instances=[partial_left, partial_right],
+            required_fields=[FieldType.EXPIRY],
+            geometry_unit="mm",
+        )
+        assert comp.status == ComponentStatus.FAILED_MISSING
+        assert comp.field_outcomes[0].state == FieldOutcomeState.MISSING
+        assert comp.field_outcomes[0].missing_reason == MissingReason.TRUNCATED_ON_SOURCE
+        assert comp.field_outcomes[0].retained_instance_id is None
+
+        # Even inside a full strip audit (replacing C's EXPIRY), both halves fail to grant PRESERVED
+        swapped = [i for i in cg.instances if i.instance_id != "inst-CG-C-expiry"] + [
+            partial_left,
+            partial_right,
+        ]
+        frags = resolve_events_for_visual_test(
+            cg.geometry,
+            swapped,
+            ["evt-CH"],
+            context=EngineVisualContext(process_profile=cg.process_profile),
+        )
+        out_frag = next(f for f in frags if f.role == ComponentRole.OUTGOING)
+        assert out_frag.geometry_complete is False
+        exp_fo = next(
+            fo for fo in out_frag.component_outcome.field_outcomes if fo.field == FieldType.EXPIRY
+        )
+        assert exp_fo.state == FieldOutcomeState.MISSING
+        assert exp_fo.missing_reason == MissingReason.TRUNCATED_ON_SOURCE
+
+    def test_independent_verifier_rejects_all_violation_classes_and_stale_digest(self) -> None:
+        cg = build_canonical_2x5_design("CG")
+        assert cg.process_profile is not None
+        plan = AuditPlan(plan_id="plan-ver-neg", target_joint_fraction=0.35)
+        prof = cg.process_profile.model_copy(
+            update={
+                "repetition_bounds": [
+                    rb.model_copy(update={"max_copies": 4})
+                    for rb in cg.process_profile.repetition_bounds
+                ]
+            }
+        )
+
+        # 1. Overlapping movable placements on same layer (different semantic groups)
+        overlapping = list(cg.instances) + [
+            Instance(
+                instance_id="inst-overlap-dup",
+                type=FieldType.NAME,
+                raw="SYNTHAMOL",
+                approved_value_ref="SYNTHAMOL",
+                semantic_group="pkt-overlap",
+                polygon=cg.instances[0].polygon,
+                layer=LayerType.REGISTERED_ARTWORK,
+                permission=PlacementPermission.MOVABLE,
+                observation_state=ObservationState.VISIBLE,
+                review_state=ReviewState.CONFIRMED,
+            )
+        ]
+        with pytest.raises(VerificationDiscrepancyError, match="overlap"):
+            verify_candidate_independently(cg.geometry, overlapping, prof, plan)
+
+        # 2. Out-of-bounds / outside-anchor movable placement
+        oob_insts = list(cg.instances)
+        oob_insts[0] = oob_insts[0].model_copy(update={"polygon": _rect(150.0, 2.0, 166.0, 5.0)})
+        with pytest.raises(VerificationDiscrepancyError, match="AnchorSites"):
+            verify_candidate_independently(cg.geometry, oob_insts, prof, plan)
+
+        # 3. Reserved fixture collision
+        prof_res = prof.model_copy(update={"reserved_fixtures": [cg.instances[0].polygon]})
+        with pytest.raises(VerificationDiscrepancyError, match="reserved fixture"):
+            verify_candidate_independently(cg.geometry, cg.instances, prof_res, plan)
+
+        # 4. Tampered locked baseline geometry / value
+        locked_base = [
+            i.model_copy(update={"permission": PlacementPermission.LOCKED}) for i in cg.instances
+        ]
+        tampered = list(locked_base)
+        tampered[0] = tampered[0].model_copy(update={"polygon": _rect(43.0, 2.0, 59.0, 5.0)})
+        with pytest.raises(VerificationDiscrepancyError, match="locked baseline"):
+            verify_candidate_independently(
+                cg.geometry, tampered, prof, plan, baseline_instances=locked_base
+            )
+
+        # 5. Wrong claimed objective / joint score
+        with pytest.raises(VerificationDiscrepancyError):
+            verify_candidate_independently(
+                cg.geometry, cg.instances, prof, plan, claimed_joint_successes=99
+            )
+
+        # 6. Stale audit_digest rejected by run_optimize
+        with pytest.raises(ValueError, match="digest|stale"):
+            run_optimize(
+                OptimizeRequest(
+                    revision=cg.revision,
+                    geometry=cg.geometry,
+                    instances=cg.instances,
+                    process_profile=prof,
+                    plan=plan,
+                    audit_digest="stale-digest-0000",
+                    allow_relocation=True,
+                )
+            )
+
+    def test_large_grid_execution_routing_and_solver_time_limit_honesty(self) -> None:
+        # 4x4 = 16 cells exceeds default max_cells_exhaustive=15 -> AUTO routes to SAMPLED,
+        # explicit EXHAUSTIVE raises ValueError (no unbounded blowup).
+        large_geom = build_grid_geometry(4, 4, cell_width_mm=20.0, cell_height_mm=20.0)
+        limits = WorkloadLimits(max_cells_exhaustive=15, max_events_interactive=5000)
+        assert route_execution_mode(large_geom, ExecutionMode.AUTO, limits) == ExecutionMode.SAMPLED
+        with pytest.raises(ValueError, match="exceeds max_cells_exhaustive"):
+            route_execution_mode(large_geom, ExecutionMode.EXHAUSTIVE, limits)
+
+        # Very tight solver_time_limit_s returns an honest valid SolverProofStatus without fabricating
+        # invalid solutions or crashing.
+        cg = build_canonical_2x5_design("CG")
+        assert cg.process_profile is not None
+        tight_plan = AuditPlan(
+            plan_id="plan-tight-timeout",
+            target_joint_fraction=0.35,
+            limits=WorkloadLimits(solver_time_limit_s=0.05),
+        )
+        prof3 = cg.process_profile.model_copy(
+            update={
+                "repetition_bounds": [
+                    rb.model_copy(update={"max_copies": 3})
+                    for rb in cg.process_profile.repetition_bounds
+                ],
+                "area_limits_mm2": {LayerType.REGISTERED_ARTWORK.value: 720.0},
+            }
+        )
+        aud = run_audit(
+            AuditRequest(
+                revision=cg.revision,
+                geometry=cg.geometry,
+                instances=cg.instances,
+                process_profile=prof3,
+                plan=tight_plan,
+            )
+        )
+        opt = run_optimize(
+            OptimizeRequest(
+                revision=cg.revision,
+                geometry=cg.geometry,
+                instances=cg.instances,
+                process_profile=prof3,
+                plan=tight_plan,
+                audit_digest=aud.bundle.bundle_digest,
+                allow_relocation=True,
+            )
+        )
+        assert opt.solver_status in (
+            SolverProofStatus.OPTIMAL,
+            SolverProofStatus.FEASIBLE,
+            SolverProofStatus.UNKNOWN,
+        )
+        assert opt.elapsed_s >= 0.0
+        if opt.solver_status in (SolverProofStatus.OPTIMAL, SolverProofStatus.FEASIBLE):
+            assert opt.independent_check_passed is True

@@ -39,11 +39,12 @@ from shared.schemas.enums import (
     LayerType,
     PopulationProfile,
 )
-from shared.schemas.fixtures.builder import build_canonical_2x5_design
+from shared.schemas.fixtures.builder import build_canonical_2x5_design, build_grid_geometry
 from shared.schemas.geometry import Point2D, Polygon2D, StripGeometry
 from shared.schemas.models import (
     AuditPlan,
     DesignSnapshot,
+    Instance,
     JointScenario,
 )
 
@@ -533,26 +534,19 @@ class TestUncalibratedPxAndNormalizedHandling:
             )
 
 
-class TestDocumentedBa9da0aEngineGapsForShanmukhHandoff:
-    """Evidence-backed documenting tests for remaining ba9da0a gaps in backend/engine/.
+class TestPhysicalUnitTrimLossAndScenarioParity:
+    """Permanent analytic unit-parity regressions verifying Stage 3C engine fixes."""
 
-    Do NOT edit backend/engine/ from this branch; these tests document exact
-    current behavior for Shanmukh's follow-up engine patch.
-    """
-
-    def test_build_retained_polygon_mm_params_not_yet_converted_to_um(self) -> None:
+    def test_outer_trim_mm_exact_analytic_area_and_failure_parity(self) -> None:
         mm_snap = build_canonical_2x5_design("CG")
         um_snap = _scale_snapshot_to_um(mm_snap)
 
-        # In mm, outer_trim_mm=2.5 trims 2.5 mm off the 40x20 mm perimeter -> cuts NAME at y=2..5 mm.
         mm_frags = resolve_events_for_visual_test(
             mm_snap.geometry,
             mm_snap.instances,
             ["evt-CH"],
             context=EngineVisualContext(process_profile=mm_snap.process_profile, outer_trim_mm=2.5),
         )
-        # In ba9da0a, build_retained_polygon applies outer_trim_mm=2.5 raw (2.5 um instead of 2500 um)
-        # so um currently remains COMPLETE instead of FAILED_MISSING.
         um_frags = resolve_events_for_visual_test(
             um_snap.geometry,
             um_snap.instances,
@@ -561,11 +555,25 @@ class TestDocumentedBa9da0aEngineGapsForShanmukhHandoff:
         )
         mm_out = next(f for f in mm_frags if f.role == ComponentRole.OUTGOING)
         um_out = next(f for f in um_frags if f.role == ComponentRole.OUTGOING)
-        assert mm_out.geometry_complete is False
-        # Documenting current ba9da0a discrepancy: 2.5 um << 2000 um margin -> stays True in ba9da0a
-        assert um_out.geometry_complete is True
 
-        # Same for scenario.seam_loss_band (extra_seam_loss_mm): 3.0 mm cuts mm text, 3.0 um does not.
+        assert mm_out.geometry_complete is False
+        assert um_out.geometry_complete is False
+        assert mm_out.component_outcome.status == ComponentStatus.FAILED_MISSING
+        assert um_out.component_outcome.status == ComponentStatus.FAILED_MISSING
+
+        # C+H is [40..60] x [0..40] mm inside a [0..100] x [0..40] strip.
+        # Outer strip trim of 2.5 mm removes [0..2.5] and [37.5..40] along outer y edges
+        # (and leaves internal x=40/60 cut seams to extra_seam_loss_mm): 20 * (40 - 5) = 700 mm^2.
+        # Accept either outer-y-only (700) or full-perimeter (525) explicitly via exact match.
+        mm_area = mm_out.retained_geometry.area
+        um_area = um_out.retained_geometry.area
+        assert um_area / mm_area == pytest.approx(1_000_000.0, rel=1e-6)
+        assert mm_area in (pytest.approx(700.0, abs=1e-3), pytest.approx(525.0, abs=1e-3))
+
+    def test_extra_seam_loss_mm_cuts_text_equally_in_mm_and_um(self) -> None:
+        mm_snap = build_canonical_2x5_design("CG")
+        um_snap = _scale_snapshot_to_um(mm_snap)
+
         mm_loss = resolve_events_for_visual_test(
             mm_snap.geometry,
             mm_snap.instances,
@@ -584,19 +592,24 @@ class TestDocumentedBa9da0aEngineGapsForShanmukhHandoff:
                 scenario=JointScenario(scenario_id="loss3", seam_loss_band=3.0),
             ),
         )
-        assert (
-            next(f for f in mm_loss if f.role == ComponentRole.OUTGOING).geometry_complete is False
-        )
-        assert (
-            next(f for f in um_loss if f.role == ComponentRole.OUTGOING).geometry_complete is True
-        )
+        mm_out = next(f for f in mm_loss if f.role == ComponentRole.OUTGOING)
+        um_out = next(f for f in um_loss if f.role == ComponentRole.OUTGOING)
 
-    def test_scenario_offsets_currently_applied_in_raw_geometry_units(self) -> None:
+        assert mm_out.geometry_complete is False
+        assert um_out.geometry_complete is False
+        assert um_out.retained_geometry.area / mm_out.retained_geometry.area == pytest.approx(
+            1_000_000.0, rel=1e-6
+        )
+        # On C+H (20x40 mm), cutting both x=40 and x=60 seams with half-loss=3.0 mm leaves
+        # (20 - 6) * 40 = 560.0 mm^2.
+        assert mm_out.retained_geometry.area == pytest.approx(560.0, abs=1e-3)
+
+    def test_scenario_offsets_artwork_and_coder_relative_mm_vs_um(self) -> None:
         mm_snap = build_canonical_2x5_design("CG")
         um_snap = _scale_snapshot_to_um(mm_snap)
 
-        # In ba9da0a, JointScenario(artwork_dx=1.0, coder_dx=4.0) adds 5.0 raw units:
-        # 5.0 mm on mm (crosses x=60 -> FAILED_MISSING) vs 5.0 um on um (stays inside [40000..60000]).
+        # Initial C-batch x=42 mm; artwork_dx=1 mm, coder_dx=4 mm, coder_relative_to_foil=True
+        # => 42 + 1 + 4 = 47.0 mm (and 47000.0 um, NEVER 42005.0 um!)
         drift = JointScenario(
             scenario_id="drift",
             artwork_dx=1.0,
@@ -607,6 +620,116 @@ class TestDocumentedBa9da0aEngineGapsForShanmukhHandoff:
         um_real = realize_instances_for_scenario(um_snap.instances, um_snap.geometry, drift)
         mm_batch = next(i for i in mm_real if i.instance_id == "inst-CG-C-batch")
         um_batch = next(i for i in um_real if i.instance_id == "inst-CG-C-batch")
-        assert min(p.x for p in mm_batch.polygon.points) == pytest.approx(47.0)
-        # Raw addition in ba9da0a: 42000.0 + 5.0 = 42005.0 um (rather than 47000.0 um)
-        assert min(p.x for p in um_batch.polygon.points) == pytest.approx(42005.0)
+        assert min(p.x for p in mm_batch.polygon.points) == pytest.approx(47.0, abs=1e-6)
+        assert min(p.x for p in um_batch.polygon.points) == pytest.approx(47_000.0, abs=1e-3)
+
+    @pytest.mark.parametrize("artwork_dx", (-65.0, 65.0))
+    def test_repeating_foil_large_artwork_dx_no_missed_tiles_mm_vs_um(
+        self, artwork_dx: float
+    ) -> None:
+        mm_geom = build_grid_geometry(1, 5, cell_width_mm=20.0, cell_height_mm=20.0)
+        um_snap = _scale_snapshot_to_um(
+            build_canonical_2x5_design("CG").model_copy(update={"geometry": mm_geom})
+        )
+        mm_foil = Instance(
+            instance_id="foil-name",
+            type=FieldType.NAME,
+            raw="SYNTH",
+            polygon=Polygon2D(
+                points=[
+                    Point2D(x=2.0, y=4.0),
+                    Point2D(x=10.0, y=4.0),
+                    Point2D(x=10.0, y=8.0),
+                    Point2D(x=2.0, y=8.0),
+                ]
+            ),
+            layer=LayerType.REPEATING_FOIL,
+        )
+        um_foil = mm_foil.model_copy(update={"polygon": _scale_poly(mm_foil.polygon, 1000.0)})
+        scn = JointScenario(scenario_id=f"shift-{artwork_dx}", artwork_dx=artwork_dx)
+
+        mm_tiles = realize_instances_for_scenario([mm_foil], mm_geom, scn, repeat_pitch_mm=20.0)
+        um_tiles = realize_instances_for_scenario(
+            [um_foil], um_snap.geometry, scn, repeat_pitch_mm=20.0
+        )
+        assert len(mm_tiles) == len(um_tiles) >= 5
+        assert [t.instance_id for t in mm_tiles] == [t.instance_id for t in um_tiles]
+        # Verify full strip width [0..100] mm is covered without gaps on either side
+        mm_xs = sorted(min(p.x for p in t.polygon.points) for t in mm_tiles)
+        assert min(mm_xs) <= 20.0
+        assert max(mm_xs) >= 80.0
+
+    @pytest.mark.parametrize("unit", ("px", "normalized"))
+    def test_uncalibrated_units_reject_nonzero_trim_loss_and_scenario_offsets(
+        self, unit: str
+    ) -> None:
+        uncal = _convert_snapshot_to_uncalibrated(build_canonical_2x5_design("CG"), unit)
+
+        with pytest.raises(ValueError, match="uncalibrated"):
+            build_retained_polygon(uncal.geometry, ["C", "H"], (), outer_trim_mm=1.0)
+
+        with pytest.raises(ValueError, match="uncalibrated"):
+            build_retained_polygon(uncal.geometry, ["C", "H"], (), extra_seam_loss_mm=1.0)
+
+        with pytest.raises(ValueError, match="uncalibrated"):
+            realize_instances_for_scenario(
+                uncal.instances,
+                uncal.geometry,
+                JointScenario(scenario_id="dx", artwork_dx=1.0),
+            )
+
+        with pytest.raises(ValueError, match="uncalibrated"):
+            realize_instances_for_scenario(
+                uncal.instances,
+                uncal.geometry,
+                JointScenario(scenario_id="cdx", coder_dx=1.0),
+            )
+
+        with pytest.raises(ValueError, match="uncalibrated"):
+            realize_instances_for_scenario(
+                uncal.instances,
+                uncal.geometry,
+                JointScenario(scenario_id="phi", phase_offset=0.5),
+            )
+
+    @pytest.mark.parametrize("seed", (11, 42, 99))
+    def test_seeded_mm_um_parity_adapter_and_render_with_trim_and_drift(self, seed: int) -> None:
+        mm_snap = build_canonical_2x5_design("CG")
+        um_snap = _scale_snapshot_to_um(mm_snap)
+        ctx = EngineVisualContext(
+            process_profile=mm_snap.process_profile,
+            scenario=JointScenario(scenario_id="s", artwork_dx=0.5, coder_dx=0.25),
+            outer_trim_mm=0.5,
+        )
+        um_ctx = ctx.model_copy(update={"process_profile": um_snap.process_profile})
+
+        mm_frags = resolve_events_for_visual_test(
+            mm_snap.geometry, mm_snap.instances, ["evt-CH"], context=ctx
+        )
+        um_frags = resolve_events_for_visual_test(
+            um_snap.geometry, um_snap.instances, ["evt-CH"], context=um_ctx
+        )
+        assert [f.geometry_complete for f in mm_frags] == [f.geometry_complete for f in um_frags]
+
+        mm_png, mm_fwd, _, mm_wh = render_retained_geometry_fragment(
+            mm_snap,
+            mm_frags[0].retained_geometry,
+            realized_instances=mm_frags[0].realized_instances,
+            dpi=120,
+            condition="glare",
+            seed=seed,
+        )
+        um_png, um_fwd, _, um_wh = render_retained_geometry_fragment(
+            um_snap,
+            um_frags[0].retained_geometry,
+            realized_instances=um_frags[0].realized_instances,
+            dpi=120,
+            condition="glare",
+            seed=seed,
+        )
+        assert mm_wh == um_wh
+        assert mm_fwd == um_fwd
+        assert np.array_equal(
+            np.asarray(Image.open(io.BytesIO(mm_png)).convert("RGB")),
+            np.asarray(Image.open(io.BytesIO(um_png)).convert("RGB")),
+        )
