@@ -13,6 +13,9 @@ from backend.vision.types import (
     ViewTransformSpec,
 )
 from backend.vision.validation import (
+    _analyze_field_consistency,
+    _normalize_name_for_comparison,
+    classify_occurrence_truncation,
     derive_reviewed_revision,
     validate_raw_extraction,
     validate_vision_revision,
@@ -740,6 +743,503 @@ def test_validate_vision_revision_polygon_bounds_and_validity() -> None:
     )
     assert report_nan.valid is False
     assert any("non-finite" in b for b in report_nan.blockers)
+
+
+# ---------------------------------------------------------------------------
+# Stage 3 Worker A — P0-1 Semantic Reconciliation, P0-1b, P1-2 & Sec 18
+# ---------------------------------------------------------------------------
+def test_trademark_and_joiner_name_variants_are_equivalent() -> None:
+    payload = RawExtractionPayload(
+        instances=[
+            RawDetectedInstance(type="NAME", raw="Brand-500", box_2d=[50, 50, 120, 250]),
+            RawDetectedInstance(type="NAME", raw="BRAND-500®", box_2d=[200, 50, 270, 250]),
+            RawDetectedInstance(type="NAME", raw="Brand™ 500", box_2d=[350, 50, 420, 250]),
+            RawDetectedInstance(type="NAME", raw="Brand\u200d-500.", box_2d=[500, 50, 570, 250]),
+        ]
+    )
+    res = validate_raw_extraction(payload, _view(), {"foil-1"})
+
+    assert res.valid is True
+    assert res.needs_fallback is False
+    assert res.contradictory_fields == []
+    assert res.blockers == []
+    assert res.name_alias_warnings == []
+    # Verbatim raw text must never be mutated
+    assert [i.raw for i in res.instances] == [
+        "Brand-500",
+        "BRAND-500®",
+        "Brand™ 500",
+        "Brand\u200d-500.",
+    ]
+
+
+def test_multilingual_name_repeats_emit_non_blocking_review_note() -> None:
+    payload = RawExtractionPayload(
+        instances=[
+            RawDetectedInstance(type="NAME", raw="SynthAid-650®", box_2d=[50, 50, 120, 250]),
+            RawDetectedInstance(type="NAME", raw="डोलो-६५०", box_2d=[250, 50, 320, 250]),
+        ]
+    )
+    res = validate_raw_extraction(payload, _view(), {"foil-1"})
+
+    assert res.contradictory_fields == []
+    assert res.blockers == []
+    assert res.needs_fallback is False
+    assert any("multilingual_name_alias_review" in note for note in res.name_alias_warnings)
+
+
+def test_brand_generic_and_composition_name_variants_emit_non_blocking_review_note() -> None:
+    payload = RawExtractionPayload(
+        instances=[
+            RawDetectedInstance(type="NAME", raw="SampleBrand® 250", box_2d=[50, 50, 120, 280]),
+            RawDetectedInstance(
+                type="NAME", raw="SampleGeneric Tablets I.P.", box_2d=[220, 50, 290, 350]
+            ),
+            RawDetectedInstance(
+                type="NAME", raw="Rx SampleGeneric Anhydrous", box_2d=[390, 50, 460, 350]
+            ),
+        ]
+    )
+    res = validate_raw_extraction(payload, _view(), {"foil-1"})
+
+    assert res.contradictory_fields == []
+    assert res.blockers == []
+    assert res.needs_fallback is False
+    assert any("brand_generic_or_composition_review" in note for note in res.name_alias_warnings)
+
+
+@pytest.mark.parametrize(
+    ("name_a", "name_b"),
+    [
+        ("Alpha-650", "Alpha-500"),
+        ("SynthA", "SynthB"),
+        ("MedOne 100", "MedOne 200"),
+        ("DrugA Tablets IP 500 mg", "DrugA Tablets IP 650 mg"),
+    ],
+)
+def test_incompatible_same_script_names_still_hard_block(name_a: str, name_b: str) -> None:
+    payload = RawExtractionPayload(
+        instances=[
+            RawDetectedInstance(type="NAME", raw=name_a, box_2d=[50, 50, 120, 280]),
+            RawDetectedInstance(type="NAME", raw=name_b, box_2d=[350, 50, 420, 280]),
+        ]
+    )
+    res = validate_raw_extraction(payload, _view(), {"foil-1"})
+
+    assert res.valid is False
+    assert res.needs_fallback is True
+    assert "NAME" in res.contradictory_fields
+    assert len(res.blockers) >= 1
+
+
+def test_strength_trailing_period_allowed_but_unit_or_value_conflict_blocks() -> None:
+    ok_payload = RawExtractionPayload(
+        instances=[
+            RawDetectedInstance(type="STRENGTH", raw="650 mg.", box_2d=[50, 50, 120, 250]),
+            RawDetectedInstance(type="STRENGTH", raw="650 mg", box_2d=[250, 50, 320, 250]),
+        ]
+    )
+    ok_res = validate_raw_extraction(ok_payload, _view(), {"foil-1"})
+    assert ok_res.valid is True
+    assert ok_res.contradictory_fields == []
+
+    bad_payload = RawExtractionPayload(
+        instances=[
+            RawDetectedInstance(type="STRENGTH", raw="500 mg", box_2d=[50, 50, 120, 250]),
+            RawDetectedInstance(type="STRENGTH", raw="500 mcg", box_2d=[250, 50, 320, 250]),
+        ]
+    )
+    bad_res = validate_raw_extraction(bad_payload, _view(), {"foil-1"})
+    assert bad_res.valid is False
+    assert bad_res.needs_fallback is True
+    assert "STRENGTH" in bad_res.contradictory_fields
+
+
+def test_approved_value_ref_reconciles_or_blocks_conflict() -> None:
+    reconciled = [
+        Instance(
+            instance_id="n1",
+            type=FieldType.NAME,
+            raw="SynthAid-650®",
+            approved_value_ref="SYNTHAID 650",
+            polygon=_rect_poly(1, 1, 10, 5),
+        ),
+        Instance(
+            instance_id="n2",
+            type=FieldType.NAME,
+            raw="डोलो-६५०",
+            approved_value_ref="SYNTHAID 650",
+            polygon=_rect_poly(20, 1, 30, 5),
+        ),
+    ]
+    c_fields, blockers, notes = _analyze_field_consistency(reconciled)
+    assert c_fields == []
+    assert blockers == []
+    assert notes == []
+
+    conflicting = [
+        reconciled[0],
+        reconciled[1].model_copy(update={"approved_value_ref": "OTHER_PRODUCT"}),
+    ]
+    c_fields2, blockers2, _notes2 = _analyze_field_consistency(conflicting)
+    assert "NAME" in c_fields2
+    assert len(blockers2) >= 1
+
+
+def test_validate_vision_revision_surfaces_non_blocking_review_notes() -> None:
+    snap = build_canonical_2x5_design("CG")
+    rev = snap.revision.model_copy(
+        update={"width": 100.0, "height": 50.0, "unit": "mm", "scale_evidence": "calibrated_mm"}
+    )
+    insts = [
+        Instance(
+            instance_id="n1",
+            type=FieldType.NAME,
+            raw="BrandName®",
+            polygon=_rect_poly(2, 2, 20, 8),
+        ),
+        Instance(
+            instance_id="n2",
+            type=FieldType.NAME,
+            raw="डोलो-६५०",
+            polygon=_rect_poly(30, 2, 50, 8),
+        ),
+    ]
+    report = validate_vision_revision(
+        ValidateRequest(revision=rev, geometry=snap.geometry, instances=insts)
+    )
+    assert report.valid is True
+    assert report.contradictory_fields == []
+    assert report.blockers == []
+    assert len(report.review_notes) >= 1
+
+
+def test_partial_edge_repeat_skips_fallback_when_visible_exists_but_sole_batch_escalates() -> None:
+    # Redundant factory-cut NAME repeat alongside clean VISIBLE NAME -> no Neon fallback
+    redundant = RawExtractionPayload(
+        instances=[
+            RawDetectedInstance(type="NAME", raw="Brand-500", box_2d=[100, 100, 180, 350]),
+            RawDetectedInstance(
+                type="NAME",
+                raw="500",
+                observation_state="partial",
+                box_2d=[920, 100, 995, 220],
+                issue="Cut off at bottom edge of photo frame",
+            ),
+        ]
+    )
+    res_redundant = validate_raw_extraction(redundant, _view(), {"foil-1"})
+    assert res_redundant.needs_fallback is False
+    assert res_redundant.contradictory_fields == []
+    assert len(res_redundant.uncertain_instance_ids) == 1
+    assert len(res_redundant.instances) == 2
+
+    # Sole BATCH marked partial -> MUST escalate to fallback!
+    sole_batch = RawExtractionPayload(
+        instances=[
+            RawDetectedInstance(type="NAME", raw="Brand-500", box_2d=[100, 100, 180, 350]),
+            RawDetectedInstance(
+                type="BATCH",
+                raw="B.NO.5S...2437",
+                observation_state="partial",
+                box_2d=[400, 600, 650, 660],
+                issue="Obscured by foil crease/embossing",
+            ),
+        ]
+    )
+    res_sole = validate_raw_extraction(sole_batch, _view(), {"foil-1"})
+    assert res_sole.needs_fallback is True
+    assert len(res_sole.uncertain_instance_ids) == 1
+
+
+def test_repeat_count_mismatch_warns_small_delta_and_escalates_large_omission() -> None:
+    small_delta = RawExtractionPayload(
+        instances=[
+            RawDetectedInstance(
+                type="NAME",
+                raw="Brand-500",
+                box_2d=[i * 150 + 50, 50, i * 150 + 110, 250],
+            )
+            for i in range(4)
+        ],
+        repeat_counts={"NAME": 6},  # diff=2 -> warning only
+    )
+    res_small = validate_raw_extraction(small_delta, _view(), {"foil-1"})
+    assert res_small.needs_fallback is False
+    assert any("repeat_count_mismatch" in i for i in res_small.issues)
+
+    large_omission = RawExtractionPayload(
+        instances=[
+            RawDetectedInstance(type="NAME", raw="Brand-500", box_2d=[50, 50, 120, 250]),
+            RawDetectedInstance(type="NAME", raw="Brand-500", box_2d=[250, 50, 320, 250]),
+        ],
+        repeat_counts={"NAME": 8},  # diff=6 >= 3 and kept=2 < 4.0 -> escalate
+    )
+    res_large = validate_raw_extraction(large_omission, _view(), {"foil-1"})
+    assert res_large.needs_fallback is True
+    assert any("repeat_count_mismatch" in i for i in res_large.issues)
+
+
+@pytest.mark.parametrize(
+    ("obs", "issue", "poly_coords", "verified_boundary", "expected_cause"),
+    [
+        (ObservationState.VISIBLE, None, (100, 100, 200, 150), None, "complete"),
+        (ObservationState.ABSENT, None, (100, 100, 200, 150), None, "absent"),
+        (
+            ObservationState.PARTIAL,
+            "Blue ballpoint pen handwriting overlaps digits",
+            (100, 100, 200, 150),
+            None,
+            "handwriting_obscured",
+        ),
+        (
+            ObservationState.PARTIAL,
+            "Foil crease and glare obscure middle char",
+            (100, 100, 200, 150),
+            None,
+            "glare_wrinkle_embossed",
+        ),
+        (
+            ObservationState.UNREADABLE,
+            "Motion blur and low resolution",
+            (100, 100, 200, 150),
+            None,
+            "low_resolution",
+        ),
+        (
+            ObservationState.PARTIAL,
+            "Severed at dispensing cut seam",
+            (100, 100, 200, 150),
+            None,
+            "dispensing_cut_truncated",
+        ),
+        # Photo frame border WITHOUT verified strip boundary -> NEVER claim manufacturing_edge_truncated
+        (
+            ObservationState.PARTIAL,
+            "Cut off at bottom edge",
+            (100, 392, 200, 400),
+            None,
+            "photo_frame_clipped",
+        ),
+        # Touches VERIFIED strip boundary -> manufacturing_edge_truncated
+        (
+            ObservationState.PARTIAL,
+            "Cut off at strip edge",
+            (100, 345, 200, 360),
+            (50, 50, 950, 355),
+            "manufacturing_edge_truncated",
+        ),
+        # Edge cue inside interior with no boundary contact -> unknown
+        (
+            ObservationState.PARTIAL,
+            "Truncated text",
+            (100, 100, 200, 150),
+            (50, 50, 950, 355),
+            "unknown",
+        ),
+    ],
+)
+def test_classify_occurrence_truncation(
+    obs: ObservationState,
+    issue: str | None,
+    poly_coords: tuple[float, float, float, float],
+    verified_boundary: tuple[float, float, float, float] | None,
+    expected_cause: str,
+) -> None:
+    inst = Instance(
+        instance_id="t1",
+        type=FieldType.BATCH,
+        raw=None if obs in (ObservationState.ABSENT, ObservationState.UNREADABLE) else "LOT 1",
+        polygon=_rect_poly(*poly_coords),
+        observation_state=obs,
+        issue=issue,
+    )
+    v_poly = _rect_poly(*verified_boundary) if verified_boundary is not None else None
+    cause = classify_occurrence_truncation(
+        inst,
+        image_width=1000.0,
+        image_height=400.0,
+        verified_strip_boundary=v_poly,
+    )
+    assert cause == expected_cause
+
+
+def test_validate_raw_extraction_populates_truncation_classifications() -> None:
+    payload = RawExtractionPayload(
+        instances=[
+            RawDetectedInstance(type="NAME", raw="Brand-500", box_2d=[100, 100, 200, 300]),
+            RawDetectedInstance(
+                type="NAME",
+                raw="500",
+                observation_state="partial",
+                box_2d=[950, 100, 1000, 220],
+                issue="Cut off at bottom edge",
+            ),
+        ]
+    )
+    res = validate_raw_extraction(payload, _view(), {"foil-1"})
+    assert len(res.truncation_classifications) == 2
+    assert res.truncation_classifications[res.instances[0].instance_id] == "complete"
+    assert res.truncation_classifications[res.instances[1].instance_id] == "photo_frame_clipped"
+
+
+@pytest.mark.parametrize(
+    ("name_a", "name_b"),
+    [
+        # Cross-script numeric mismatch (650 vs 500)
+        ("Dolo-650", "डोलो-५००"),
+        # Brand-vs-generic numeric mismatch (650 vs 500)
+        ("Dolo-650", "Paracetamol Tablets IP 500 mg"),
+        # Two different drugs both containing dosage-form word 'Tablets'
+        ("Diamox® Tablets", "Crocin® Tablets"),
+        # Two different pharmacopoeial/generic drugs with zero active-substance overlap
+        ("Paracetamol Tablets IP", "Ibuprofen Tablets IP"),
+        ("Paracetamol Tablets IP 500 mg", "Azithromycin Tablets IP 500 mg"),
+    ],
+)
+def test_stage3_c1_conflicting_medicine_identities_hard_block(name_a: str, name_b: str) -> None:
+    payload = RawExtractionPayload(
+        instances=[
+            RawDetectedInstance(type="NAME", raw=name_a, box_2d=[50, 50, 120, 320]),
+            RawDetectedInstance(type="NAME", raw=name_b, box_2d=[350, 50, 420, 380]),
+        ]
+    )
+    res = validate_raw_extraction(payload, _view(), {"foil-1"})
+
+    assert res.valid is False
+    assert res.needs_fallback is True
+    assert "NAME" in res.contradictory_fields
+    assert len(res.blockers) >= 1
+
+
+def test_stage3_c1_legitimate_brand_and_matching_generic_still_non_blocking() -> None:
+    payload = RawExtractionPayload(
+        instances=[
+            RawDetectedInstance(type="NAME", raw="Diamox® Tablets", box_2d=[50, 50, 120, 320]),
+            RawDetectedInstance(
+                type="NAME", raw="Acetazolamide Tablets I.P.", box_2d=[220, 50, 290, 380]
+            ),
+            RawDetectedInstance(type="NAME", raw="Acetazolamide I.P.", box_2d=[390, 50, 460, 320]),
+        ]
+    )
+    res = validate_raw_extraction(payload, _view(), {"foil-1"})
+    assert res.contradictory_fields == []
+    assert res.blockers == []
+    assert res.needs_fallback is False
+    assert any("brand_generic_or_composition_review" in n for n in res.name_alias_warnings)
+
+
+def test_stage3_r1_superscripts_subscripts_and_vulgar_fractions_preserved() -> None:
+    assert _normalize_name_for_comparison("Factor 10³") != _normalize_name_for_comparison(
+        "Factor 103"
+    )
+    assert _normalize_name_for_comparison("H₂O") != _normalize_name_for_comparison("H2O")
+    dose_frac = _normalize_name_for_comparison("Dose 5½ mg")
+    assert "51" not in dose_frac
+    assert "1/2" in dose_frac
+    assert _normalize_name_for_comparison("Brand™-500") == _normalize_name_for_comparison(
+        "Brand-500"
+    )
+
+
+def test_stage3_r2_cutoff_plus_shadow_classifies_as_edge_clip_not_glare() -> None:
+    inst = Instance(
+        instance_id="edge-shadow",
+        type=FieldType.NAME,
+        raw=None,
+        polygon=_rect_poly(800, 380, 860, 400),
+        observation_state=ObservationState.UNREADABLE,
+        issue="Bottom edge cut off and darkened/shadowed; text not reliably legible.",
+    )
+    assert (
+        classify_occurrence_truncation(inst, image_width=1000.0, image_height=400.0)
+        == "photo_frame_clipped"
+    )
+    verified = _rect_poly(50, 50, 950, 395)
+    assert (
+        classify_occurrence_truncation(
+            inst,
+            image_width=1000.0,
+            image_height=400.0,
+            verified_strip_boundary=verified,
+        )
+        == "manufacturing_edge_truncated"
+    )
+
+
+def test_stage3c_7b_approved_value_ref_conflict_checked_across_partial_and_unreadable() -> None:
+    insts = [
+        Instance(
+            instance_id="n1",
+            type=FieldType.NAME,
+            raw="SYNTHAMOL",
+            approved_value_ref="SYNTHAMOL",
+            observation_state=ObservationState.VISIBLE,
+            polygon=_rect_poly(2, 2, 18, 5),
+        ),
+        Instance(
+            instance_id="n2",
+            type=FieldType.NAME,
+            raw="SYNTH",
+            approved_value_ref="IBUPROFEN",
+            observation_state=ObservationState.PARTIAL,
+            polygon=_rect_poly(22, 2, 28, 5),
+        ),
+    ]
+    c_fields, blockers, _notes = _analyze_field_consistency(insts)
+    assert "NAME" in c_fields
+    assert any("approved_value_ref" in b for b in blockers)
+
+    unreadable_insts = [
+        insts[0],
+        Instance(
+            instance_id="n3",
+            type=FieldType.NAME,
+            raw=None,
+            approved_value_ref="OTHER_DRUG",
+            observation_state=ObservationState.UNREADABLE,
+            polygon=_rect_poly(22, 2, 28, 5),
+        ),
+    ]
+    c_fields2, blockers2, _notes2 = _analyze_field_consistency(unreadable_insts)
+    assert "NAME" in c_fields2
+    assert len(blockers2) >= 1
+
+
+@pytest.mark.parametrize(
+    ("name_a", "name_b", "should_block"),
+    [
+        ("Levothyroxine Sodium Tablets IP 50 mcg", "Levothyroxine Sodium Tablets IP 50 mg", True),
+        ("SampleMed Tablets IP 1 g", "SampleMed Tablets IP 1 mg", True),
+        ("SampleSyrup IP 5 ml", "SampleSyrup IP 5 l", True),
+        ("SampleMed Tablets IP 500 mcg", "SampleMed Tablets IP 500 µg", False),
+        ("SampleMed Tablets IP 1 g", "SampleMed Tablets IP 1 gm", False),
+    ],
+)
+def test_stage3c_7c_name_dose_unit_mismatch_hard_blocks(
+    name_a: str, name_b: str, should_block: bool
+) -> None:
+    insts = [
+        Instance(
+            instance_id="d1",
+            type=FieldType.NAME,
+            raw=name_a,
+            polygon=_rect_poly(2, 2, 18, 5),
+        ),
+        Instance(
+            instance_id="d2",
+            type=FieldType.NAME,
+            raw=name_b,
+            polygon=_rect_poly(22, 2, 38, 5),
+        ),
+    ]
+    c_fields, blockers, _notes = _analyze_field_consistency(insts)
+    if should_block:
+        assert "NAME" in c_fields
+        assert len(blockers) >= 1
+    else:
+        assert c_fields == []
+        assert blockers == []
 
 
 def test_visible_instance_with_glare_issue_surfaces_issue_message() -> None:

@@ -10,7 +10,7 @@ from functools import lru_cache
 from typing import Literal
 
 from ortools.sat.python import cp_model
-from shapely.geometry import MultiPoint, Polygon
+from shapely.geometry import Polygon
 from shapely.ops import unary_union
 
 from backend.engine.audit import (
@@ -23,19 +23,23 @@ from backend.engine.audit import (
 from backend.engine.bounds import compute_bipartite_singleton_bound, compute_scarcity_bound
 from backend.engine.containment import (
     GeometryUnit,
+    PhysicalUnit,
     _is_covered,
     _poly_to_shapely,
     _unit_scale,
     build_retained_polygon,
     check_master_consistency,
     realize_instances_for_scenario,
+    scale_polygon_to_geometry_units,
     to_geometry_units,
 )
 from backend.engine.topology import (
     SeparationEventSpec,
     enumerate_connected_events,
     enumerate_rectangular_events,
+    filter_connected_stock,
     route_execution_mode,
+    sample_events_stratified,
 )
 from backend.engine.verifier import verify_candidate_independently
 from shared.schemas import (
@@ -70,6 +74,7 @@ from shared.schemas import (
 from shared.schemas.fixtures.builder import build_grid_geometry
 
 MAX_BUDGET_EXTRA_COPIES = 20
+_AREA_SCALE = 1_000_000
 
 
 @dataclass(frozen=True)
@@ -122,13 +127,60 @@ def _rational_weights_to_reduced_ints(weights: Sequence[float]) -> list[int]:
     return [val // g for val in ints] if g > 1 else ints
 
 
+def _resolve_frozen_events_and_weights(
+    geometry: StripGeometry,
+    plan: AuditPlan,
+) -> tuple[list[SeparationEventSpec], list[float]]:
+    """Resolve primary bounded event list & weights matching run_audit (Report p. 29)."""
+    mode = route_execution_mode(geometry, plan.execution_mode, plan.limits)
+    active_pops = (
+        [PopulationProfile.RECTANGULAR]
+        if mode == ExecutionMode.RECTANGULAR
+        else list(plan.populations)
+    )
+    primary_pop = next(
+        (
+            k
+            for k in (
+                PopulationProfile.ALL_CONNECTED,
+                PopulationProfile.RECTANGULAR,
+                PopulationProfile.CONNECTED_STOCK,
+            )
+            if k in active_pops
+        ),
+        active_pops[0],
+    )
+    if primary_pop == PopulationProfile.RECTANGULAR:
+        ev_list = enumerate_rectangular_events(geometry)
+        return ev_list, [plan.event_weights.get(e.event_id, 1.0) for e in ev_list]
+
+    cap = (
+        plan.limits.max_events_interactive
+        if mode in (ExecutionMode.SAMPLED, ExecutionMode.STREAMED)
+        else None
+    )
+    all_conn = enumerate_connected_events(geometry, max_events=cap)
+    base_ev = (
+        filter_connected_stock(all_conn)
+        if primary_pop == PopulationProfile.CONNECTED_STOCK
+        else all_conn
+    )
+    if mode == ExecutionMode.SAMPLED:
+        target_n = plan.sampling_size or min(500, plan.limits.max_events_interactive, len(base_ev))
+        strat = sample_events_stratified(
+            base_ev,
+            target_sample_size=target_n,
+            seed=plan.sampling_seed or 42,
+            protected_event_ids=set(plan.baseline_floors.pinned_event_ids),
+        )
+        return [s.event for s in strat], [s.weight for s in strat]
+    return base_ev, [plan.event_weights.get(e.event_id, 1.0) for e in base_ev]
+
+
 def _resolve_frozen_events(geometry: StripGeometry, plan: AuditPlan) -> list[SeparationEventSpec]:
     """Resolve bounded event list respecting ExecutionMode and WorkloadLimits (Report p. 29)."""
-    mode = route_execution_mode(geometry, plan.execution_mode, plan.limits)
-    if mode == ExecutionMode.RECTANGULAR:
-        return enumerate_rectangular_events(geometry)
-    cap = plan.limits.max_events_interactive if mode in (ExecutionMode.SAMPLED, ExecutionMode.STREAMED) else None
-    return enumerate_connected_events(geometry, max_events=cap)
+    events, _ = _resolve_frozen_events_and_weights(geometry, plan)
+    return events
 
 
 @lru_cache(maxsize=1)
@@ -289,7 +341,11 @@ def solve_packet_cpsat(
     t0 = time.perf_counter()
     geom = geometry or build_grid_geometry(rows=2, cols=5)
     cell_ids = [c.cell_id for c in geom.cells]
-    events = enumerate_rectangular_events(geom) if objective == "rect" else enumerate_connected_events(geom)
+    events = (
+        enumerate_rectangular_events(geom)
+        if objective == "rect"
+        else enumerate_connected_events(geom)
+    )
 
     model = cp_model.CpModel()
     x = {cid: model.new_bool_var(f"x_{cid}") for cid in cell_ids}
@@ -333,7 +389,9 @@ def solve_packet_cpsat(
         chosen = ()
         val = 0
 
-    return PacketCPSATResult(status=status, objective_value=val, selected_cells=chosen, elapsed_s=elapsed)
+    return PacketCPSATResult(
+        status=status, objective_value=val, selected_cells=chosen, elapsed_s=elapsed
+    )
 
 
 @dataclass(frozen=True)
@@ -351,9 +409,20 @@ def _group_baseline_movable(
     anchors: Sequence[AnchorSite],
     *,
     geometry_unit: GeometryUnit = "mm",
+    profile_unit: PhysicalUnit | None = None,
 ) -> list[tuple[str, list[Instance]]]:
     """Group baseline movable instances cleanly even when semantic_group or cell_hint is omitted."""
-    anchor_polys = [(a.anchor_id, _poly_to_shapely(a.polygon)) for a in anchors]
+    anchor_polys = [
+        (
+            a.anchor_id,
+            scale_polygon_to_geometry_units(
+                a.polygon, profile_unit, geometry_unit, field_name="anchor.polygon"
+            )
+            if profile_unit is not None
+            else _poly_to_shapely(a.polygon),
+        )
+        for a in anchors
+    ]
     grouped: dict[str, list[Instance]] = defaultdict(list)
 
     for inst in movable_base:
@@ -362,7 +431,11 @@ def _group_baseline_movable(
         else:
             ipoly = _poly_to_shapely(inst.polygon)
             hit_anc = next(
-                (aid for aid, ap in anchor_polys if _is_covered(ap, ipoly, geometry_unit=geometry_unit)),
+                (
+                    aid
+                    for aid, ap in anchor_polys
+                    if _is_covered(ap, ipoly, geometry_unit=geometry_unit)
+                ),
                 None,
             )
             if hit_anc is not None:
@@ -400,7 +473,10 @@ def _synthesize_candidates(
     scale = _unit_scale(geometry_unit)
     tpl_map = {t.template_id: t for t in process_profile.text_templates}
     orig_groups = _group_baseline_movable(
-        movable_base, process_profile.anchors, geometry_unit=geometry_unit
+        movable_base,
+        process_profile.anchors,
+        geometry_unit=geometry_unit,
+        profile_unit=process_profile.unit,
     )
     orig_group_polys: list[tuple[str, set[FieldType], list[Polygon]]] = [
         (gkey, {m.type for m in members}, [_poly_to_shapely(m.polygon) for m in members])
@@ -411,7 +487,9 @@ def _synthesize_candidates(
     orig_group_matches: list[list[int]] = [[] for _ in orig_group_polys]
 
     for anc in process_profile.anchors:
-        anc_poly = _poly_to_shapely(anc.polygon)
+        anc_poly = scale_polygon_to_geometry_units(
+            anc.polygon, process_profile.unit, geometry_unit, field_name="anchor.polygon"
+        )
         allowed_tpls = (
             [tpl_map[tid] for tid in anc.allowed_template_ids if tid in tpl_map]
             if anc.allowed_template_ids
@@ -422,8 +500,12 @@ def _synthesize_candidates(
         anc_h = ay1 - ay0
 
         for tpl in allowed_tpls:
-            tpl_w = to_geometry_units(tpl.width, tpl.unit, geometry_unit, field_name="template.width")
-            tpl_h = to_geometry_units(tpl.height, tpl.unit, geometry_unit, field_name="template.height")
+            tpl_w = to_geometry_units(
+                tpl.width, tpl.unit, geometry_unit, field_name="template.width"
+            )
+            tpl_h = to_geometry_units(
+                tpl.height, tpl.unit, geometry_unit, field_name="template.height"
+            )
             # Never shrink an approved template below its declared minimum (width, height) (Report p. 8)
             if tpl_w > anc_w + 1e-6 * scale or tpl_h > anc_h + 1e-6 * scale:
                 continue
@@ -434,6 +516,13 @@ def _synthesize_candidates(
                     f"Cannot synthesize candidate for template {tpl.template_id!r}: "
                     f"missing confirmed master value(s) for {missing_fields}"
                 )
+
+            if (
+                tpl.mandatory_prefix
+                and len(tpl.fields) == 1
+                and not approved_text[tpl.fields[0]].startswith(tpl.mandatory_prefix)
+            ):
+                continue
 
             n_f = len(tpl.fields)
             band_h = tpl_h / max(1, n_f)
@@ -475,17 +564,11 @@ def _synthesize_candidates(
                     template=tpl,
                     instances=tuple(sub_insts),
                     is_original_site=is_orig,
-                    area_int=round(tpl.allocated_area_mm2 * 100),
+                    area_int=math.ceil(round(tpl.allocated_area_mm2 * _AREA_SCALE, 6)),
                 )
             )
 
     return locked, candidates, orig_group_matches
-
-
-def _hull_of_instances(insts: Sequence[Instance]) -> Polygon:
-    pts = [(p.x, p.y) for inst in insts for p in inst.polygon.points]
-    hull = MultiPoint(pts).convex_hull
-    return hull if isinstance(hull, Polygon) else _poly_to_shapely(insts[0].polygon)
 
 
 def _solve_field_cpsat_core(
@@ -496,6 +579,7 @@ def _solve_field_cpsat_core(
     *,
     objective_mode: ObjectiveMode,
     events: Sequence[SeparationEventSpec],
+    event_weights: Sequence[float] | None = None,
     allow_relocation: bool = True,
     enforce_baseline_floors: bool = True,
     min_joint_target_fraction: float | None = None,
@@ -514,8 +598,14 @@ def _solve_field_cpsat_core(
     req_fields = plan.required_fields
 
     # Baseline evaluation for floor constraints
-    base_cache = _PieceEvaluatorCache(geometry, baseline_instances, scenarios, req_fields, process_profile)
-    weights = [plan.event_weights.get(e.event_id, 1.0) for e in ev_list]
+    base_cache = _PieceEvaluatorCache(
+        geometry, baseline_instances, scenarios, req_fields, process_profile
+    )
+    weights = (
+        list(event_weights)
+        if event_weights is not None
+        else [plan.event_weights.get(e.event_id, 1.0) for e in ev_list]
+    )
     w_ints = _rational_weights_to_reduced_ints(weights)
     base_summary, base_out_map, base_joint_map, _ = _summarize_population(
         PopulationProfile.ALL_CONNECTED, ev_list, weights, scenarios, base_cache
@@ -529,7 +619,10 @@ def _solve_field_cpsat_core(
                     any(
                         fo.field == ft and fo.state.value == "PRESERVED"
                         for fo in base_cache.eval_piece(
-                            u.scenario_id, ev.outgoing_cells, ev.cut_seam_ids, ComponentRole.OUTGOING
+                            u.scenario_id,
+                            ev.outgoing_cells,
+                            ev.cut_seam_ids,
+                            ComponentRole.OUTGOING,
                         ).field_outcomes
                     )
                     for u in scenarios
@@ -553,9 +646,21 @@ def _solve_field_cpsat_core(
     scale = _unit_scale(geometry.unit)
     overlap_area_tol = 1e-9 * scale * scale
     dist_tol = 1e-9 * scale
-    reserved_polys = [_poly_to_shapely(rf) for rf in process_profile.reserved_fixtures]
+    reserved_polys = [
+        scale_polygon_to_geometry_units(
+            rf, process_profile.unit, geometry.unit, field_name="reserved_fixture"
+        )
+        for rf in process_profile.reserved_fixtures
+    ]
     mask_unions: dict[str, object] = {
-        lk: unary_union([_poly_to_shapely(mp) for mp in mps])
+        lk: unary_union(
+            [
+                scale_polygon_to_geometry_units(
+                    mp, process_profile.unit, geometry.unit, field_name="printable_mask"
+                )
+                for mp in mps
+            ]
+        )
         for lk, mps in process_profile.printable_masks.items()
         if mps
     }
@@ -579,7 +684,9 @@ def _solve_field_cpsat_core(
             layer_mask = mask_unions.get(cand.template.layer.value)
             for ri in r_insts:
                 ipoly = _poly_to_shapely(ri.polygon)
-                if layer_mask is not None and not _is_covered(layer_mask, ipoly, geometry_unit=geometry.unit):  # type: ignore[arg-type]
+                if layer_mask is not None and not _is_covered(
+                    layer_mask, ipoly, geometry_unit=geometry.unit
+                ):  # type: ignore[arg-type]
                     invalid_site = True
                     break
                 for rpoly in reserved_polys:
@@ -623,8 +730,8 @@ def _solve_field_cpsat_core(
                 )
                 if not ri or not rj:
                     continue
-                pi = _hull_of_instances(ri)
-                pj = _hull_of_instances(rj)
+                pi = unary_union([_poly_to_shapely(x.polygon) for x in ri])
+                pj = unary_union([_poly_to_shapely(x.polygon) for x in rj])
                 if pi.intersection(pj).area > overlap_area_tol or (
                     clearance > 0 and pi.distance(pj) < clearance - dist_tol
                 ):
@@ -645,12 +752,16 @@ def _solve_field_cpsat_core(
 
     # Per-layer area caps (strictly separate per layer — never pool across layers)
     for l_key, limit_mm2 in process_profile.area_limits_mm2.items():
-        limit_int = round(limit_mm2 * 100)
-        layer_terms = [c.area_int * x[i] for i, c in enumerate(candidates) if c.template.layer.value == l_key]
+        limit_int = math.floor(round(limit_mm2 * _AREA_SCALE, 6))
+        layer_terms = [
+            c.area_int * x[i] for i, c in enumerate(candidates) if c.template.layer.value == l_key
+        ]
         if layer_terms:
             model.add(sum(layer_terms) <= limit_int)
 
-    locked_cache = _PieceEvaluatorCache(geometry, locked_insts, scenarios, req_fields, process_profile)
+    locked_cache = _PieceEvaluatorCache(
+        geometry, locked_insts, scenarios, req_fields, process_profile
+    )
 
     cand_realized_polys: dict[tuple[str, int, FieldType], list[Polygon]] = {}
     for u in scenarios:
@@ -661,17 +772,22 @@ def _solve_field_cpsat_core(
             for sub in r_sub:
                 poly = _poly_to_shapely(sub.polygon)
                 if clearance > 0:
-                    poly = poly.buffer(clearance, cap_style="square", join_style="mitre", mitre_limit=10.0)
+                    poly = poly.buffer(
+                        clearance, cap_style="square", join_style="mitre", mitre_limit=10.0
+                    )
                 cand_realized_polys.setdefault((u.scenario_id, idx, sub.type), []).append(poly)
 
-    has_seam_loss = any(u.seam_loss_band > 0.0 for u in scenarios) or any(
-        s.kerf_width > 0.0 or s.uncertainty_band > 0.0 or geometry.default_loss_band > 0.0
-        for s in geometry.seam_polylines
+    has_seam_loss = (
+        geometry.default_loss_band > 0.0
+        or any(u.seam_loss_band > 0.0 for u in scenarios)
+        or any(s.kerf_width > 0.0 or s.uncertainty_band > 0.0 for s in geometry.seam_polylines)
     )
     seam_cells = {s.seam_id: (s.cell_a, s.cell_b) for s in geometry.seam_polylines}
 
     retained_poly_cache: dict[tuple[str, tuple[str, ...], tuple[str, ...]], object] = {}
-    field_y_cache: dict[tuple[str, tuple[str, ...], tuple[str, ...], FieldType], int | cp_model.IntVar] = {}
+    field_y_cache: dict[
+        tuple[str, tuple[str, ...], tuple[str, ...], FieldType], int | cp_model.IntVar
+    ] = {}
     piece_z_cache: dict[tuple[str, tuple[str, ...], tuple[str, ...]], int | cp_model.IntVar] = {}
 
     def _rel_cuts(cells: tuple[str, ...], cut_ids: tuple[str, ...]) -> tuple[str, ...]:
@@ -702,7 +818,9 @@ def _solve_field_cpsat_core(
             return field_y_cache[key]
 
         locked_comp = locked_cache.eval_piece(sid, cells, rel, ComponentRole.OUTGOING)
-        if any(fo.field == ftype and fo.state.value == "PRESERVED" for fo in locked_comp.field_outcomes):
+        if any(
+            fo.field == ftype and fo.state.value == "PRESERVED" for fo in locked_comp.field_outcomes
+        ):
             field_y_cache[key] = 1
             return 1
 
@@ -725,7 +843,9 @@ def _solve_field_cpsat_core(
         field_y_cache[key] = y_var
         return y_var
 
-    def _get_piece_z(sid: str, cells: tuple[str, ...], cut_ids: tuple[str, ...]) -> int | cp_model.IntVar:
+    def _get_piece_z(
+        sid: str, cells: tuple[str, ...], cut_ids: tuple[str, ...]
+    ) -> int | cp_model.IntVar:
         rel = _rel_cuts(cells, cut_ids)
         key = (sid, cells, rel)
         if key in piece_z_cache:
@@ -766,12 +886,16 @@ def _solve_field_cpsat_core(
 
     out_stable_vars: list[int | cp_model.IntVar] = []
     joint_stable_vars: list[int | cp_model.IntVar] = []
-    joint_by_scenario: dict[str, list[int | cp_model.IntVar]] = {u.scenario_id: [] for u in scenarios}
+    joint_by_scenario: dict[str, list[int | cp_model.IntVar]] = {
+        u.scenario_id: [] for u in scenarios
+    }
     batch_stable_vars: list[int | cp_model.IntVar] = []
     exp_stable_vars: list[int | cp_model.IntVar] = []
 
     for ev in ev_list:
-        out_per_u = [_get_piece_z(u.scenario_id, ev.outgoing_cells, ev.cut_seam_ids) for u in scenarios]
+        out_per_u = [
+            _get_piece_z(u.scenario_id, ev.outgoing_cells, ev.cut_seam_ids) for u in scenarios
+        ]
         out_s = _conjunction(f"outS_{ev.event_id}", out_per_u)
         out_stable_vars.append(out_s)
 
@@ -788,10 +912,16 @@ def _solve_field_cpsat_core(
         joint_stable_vars.append(h_e)
 
         if FieldType.BATCH in req_fields:
-            b_u = [_get_field_y(u.scenario_id, ev.outgoing_cells, ev.cut_seam_ids, FieldType.BATCH) for u in scenarios]
+            b_u = [
+                _get_field_y(u.scenario_id, ev.outgoing_cells, ev.cut_seam_ids, FieldType.BATCH)
+                for u in scenarios
+            ]
             batch_stable_vars.append(_conjunction(f"bS_{ev.event_id}", b_u))
         if FieldType.EXPIRY in req_fields:
-            e_u = [_get_field_y(u.scenario_id, ev.outgoing_cells, ev.cut_seam_ids, FieldType.EXPIRY) for u in scenarios]
+            e_u = [
+                _get_field_y(u.scenario_id, ev.outgoing_cells, ev.cut_seam_ids, FieldType.EXPIRY)
+                for u in scenarios
+            ]
             exp_stable_vars.append(_conjunction(f"eS_{ev.event_id}", e_u))
 
     singleton_indices = [i for i, e in enumerate(ev_list) if len(e.outgoing_cells) == 1]
@@ -801,22 +931,33 @@ def _solve_field_cpsat_core(
     if enforce_baseline_floors:
         floors = plan.baseline_floors
         if floors.protect_outgoing_overall:
-            base_out_w = sum(w_ints[i] for i, e in enumerate(ev_list) if base_out_map.get(e.event_id, False))
-            model.add(sum(w_ints[i] * out_stable_vars[i] for i in range(len(ev_list))) >= base_out_w)
+            base_out_w = sum(
+                w_ints[i] for i, e in enumerate(ev_list) if base_out_map.get(e.event_id, False)
+            )
+            model.add(
+                sum(w_ints[i] * out_stable_vars[i] for i in range(len(ev_list))) >= base_out_w
+            )
         if floors.protect_singletons and singleton_indices:
             model.add(
-                sum(out_stable_vars[i] for i in singleton_indices) >= (base_summary.singleton_successes or 0)
+                sum(out_stable_vars[i] for i in singleton_indices)
+                >= (base_summary.singleton_successes or 0)
             )
         if floors.protect_pairs and pair_indices:
-            model.add(sum(out_stable_vars[i] for i in pair_indices) >= (base_summary.pair_successes or 0))
+            model.add(
+                sum(out_stable_vars[i] for i in pair_indices) >= (base_summary.pair_successes or 0)
+            )
         if floors.protect_batch_and_expiry:
             if batch_stable_vars:
                 model.add(sum(batch_stable_vars) >= base_field_stable[FieldType.BATCH])
             if exp_stable_vars:
                 model.add(sum(exp_stable_vars) >= base_field_stable[FieldType.EXPIRY])
         if floors.protect_joint:
-            base_joint_w = sum(w_ints[i] for i, e in enumerate(ev_list) if base_joint_map.get(e.event_id, False))
-            model.add(sum(w_ints[i] * joint_stable_vars[i] for i in range(len(ev_list))) >= base_joint_w)
+            base_joint_w = sum(
+                w_ints[i] for i, e in enumerate(ev_list) if base_joint_map.get(e.event_id, False)
+            )
+            model.add(
+                sum(w_ints[i] * joint_stable_vars[i] for i in range(len(ev_list))) >= base_joint_w
+            )
         if floors.pin_prior_successes:
             for i, e in enumerate(ev_list):
                 if base_out_map.get(e.event_id, False):
@@ -843,9 +984,9 @@ def _solve_field_cpsat_core(
 
     joint_obj_expr = sum(w_ints[i] * joint_stable_vars[i] for i in range(len(ev_list)))
     out_obj_expr = sum(w_ints[i] * out_stable_vars[i] for i in range(len(ev_list)))
-    small_qty_expr = sum(out_stable_vars[i] for i in singleton_indices) * max(1, len(pair_indices)) + sum(
-        out_stable_vars[i] for i in pair_indices
-    ) * max(1, len(singleton_indices))
+    small_qty_expr = sum(out_stable_vars[i] for i in singleton_indices) * max(
+        1, len(pair_indices)
+    ) + sum(out_stable_vars[i] for i in pair_indices) * max(1, len(singleton_indices))
     stay_original_expr = sum(
         (1 if candidates[i].is_original_site else -1) * x[i] for i in range(len(candidates))
     )
@@ -900,7 +1041,11 @@ def _solve_field_cpsat_core(
 
     solver = cp_model.CpSolver()
     solver.parameters.num_search_workers = 1
-    total_budget_s = time_limit_override_s if time_limit_override_s is not None else plan.limits.solver_time_limit_s
+    total_budget_s = (
+        time_limit_override_s
+        if time_limit_override_s is not None
+        else plan.limits.solver_time_limit_s
+    )
     per_stage_limit = max(0.25, total_budget_s / len(stages))
 
     final_status = SolverProofStatus.UNKNOWN
@@ -919,7 +1064,9 @@ def _solve_field_cpsat_core(
             break
         if st in (SolverProofStatus.OPTIMAL, SolverProofStatus.FEASIBLE):
             best_x_vals = [solver.value(v) for v in x]
-            final_status = st if final_status != SolverProofStatus.FEASIBLE else SolverProofStatus.FEASIBLE
+            final_status = (
+                st if final_status != SolverProofStatus.FEASIBLE else SolverProofStatus.FEASIBLE
+            )
             if st == SolverProofStatus.OPTIMAL:
                 opt_int = round(solver.objective_value)
                 model.add(expr == opt_int)  # type: ignore[arg-type]
@@ -945,7 +1092,10 @@ def _validate_profile_units(process_profile: ProcessProfile, geometry_unit: Geom
         raise ValueError(f"clearance_um must be >= 0, got {process_profile.clearance_um!r}")
     to_geometry_units(process_profile.clearance_um, "um", geometry_unit, field_name="clearance_um")
     if process_profile.repeat_pitch_mm is not None:
-        if not math.isfinite(process_profile.repeat_pitch_mm) or process_profile.repeat_pitch_mm <= 0.0:
+        if (
+            not math.isfinite(process_profile.repeat_pitch_mm)
+            or process_profile.repeat_pitch_mm <= 0.0
+        ):
             raise ValueError(
                 f"repeat_pitch_mm must be finite and > 0, got {process_profile.repeat_pitch_mm!r}"
             )
@@ -955,6 +1105,17 @@ def _validate_profile_units(process_profile: ProcessProfile, geometry_unit: Geom
     for tpl in process_profile.text_templates:
         to_geometry_units(tpl.width, tpl.unit, geometry_unit, field_name="template.width")
         to_geometry_units(tpl.height, tpl.unit, geometry_unit, field_name="template.height")
+    for lo in process_profile.layer_offsets:
+        for val in (*lo.dx_offsets, *lo.dy_offsets):
+            to_geometry_units(val, lo.unit, geometry_unit, field_name="layer_offset")
+    if (
+        process_profile.anchors
+        or process_profile.reserved_fixtures
+        or any(process_profile.printable_masks.values())
+    ):
+        to_geometry_units(
+            1.0, process_profile.unit, geometry_unit, field_name="process_profile.unit"
+        )
     if process_profile.area_limits_mm2 and geometry_unit not in ("mm", "um"):
         raise ValueError(
             f"Cannot enforce physical area_limits_mm2 on uncalibrated geometry unit {geometry_unit!r}"
@@ -995,25 +1156,57 @@ def _ensure_evidence_and_digest(
 
 
 def _primary_pop_summary(bundle_pops: dict[PopulationProfile, object]) -> object:
-    for key in (PopulationProfile.ALL_CONNECTED, PopulationProfile.RECTANGULAR, PopulationProfile.CONNECTED_STOCK):
+    for key in (
+        PopulationProfile.ALL_CONNECTED,
+        PopulationProfile.RECTANGULAR,
+        PopulationProfile.CONNECTED_STOCK,
+    ):
         if key in bundle_pops:
             return bundle_pops[key]
     return next(iter(bundle_pops.values()))
 
 
+def _scarcity_caps_for_profile(
+    geometry: StripGeometry,
+    instances: Sequence[Instance],
+    process_profile: ProcessProfile,
+    required_fields: Sequence[FieldType],
+) -> dict[FieldType, int]:
+    caps_by_field = {rb.field: rb.max_copies for rb in process_profile.repetition_bounds}
+    n_cells = len(geometry.cells)
+    for f in required_fields:
+        caps_by_field.setdefault(f, n_cells)
+    if process_profile.repeat_pitch_mm is not None and process_profile.repeat_pitch_mm > 0.0:
+        repeating_fields: set[FieldType] = set()
+        for tpl in process_profile.text_templates:
+            if tpl.layer == LayerType.REPEATING_FOIL:
+                repeating_fields.update(tpl.fields)
+        for inst in instances:
+            if inst.review_state != ReviewState.REJECTED and inst.layer == LayerType.REPEATING_FOIL:
+                repeating_fields.add(inst.type)
+        for f in repeating_fields:
+            if f in caps_by_field and caps_by_field[f] >= 1:
+                caps_by_field[f] = max(caps_by_field[f], n_cells)
+    return caps_by_field
+
+
 def run_optimize(request: OptimizeRequest) -> OptimizeResponse:
     """Execute POST /optimize with evidence/digest checks, scarcity bound, CP-SAT, and independent verification."""
     _ensure_evidence_and_digest(request, {"optimize_process", "illustrative_optimize"})
-    events = _resolve_frozen_events(request.geometry, request.plan)
+    events, event_weights = _resolve_frozen_events_and_weights(request.geometry, request.plan)
 
-    caps_by_field = {rb.field: rb.max_copies for rb in request.process_profile.repetition_bounds}
-    for f in request.plan.required_fields:
-        caps_by_field.setdefault(f, len(request.geometry.cells))
+    caps_by_field = _scarcity_caps_for_profile(
+        request.geometry,
+        request.instances,
+        request.process_profile,
+        request.plan.required_fields,
+    )
 
     s_bound = compute_scarcity_bound(
         geometry=request.geometry,
         max_copies_by_field=caps_by_field,
         events=events,
+        weights=event_weights,
         target_joint_fraction=request.plan.target_joint_fraction,
     )
     obj = request.objective_override or request.plan.objective_mode
@@ -1035,6 +1228,7 @@ def run_optimize(request: OptimizeRequest) -> OptimizeResponse:
         plan=request.plan,
         objective_mode=obj,
         events=events,
+        event_weights=event_weights,
         allow_relocation=request.allow_relocation,
         enforce_baseline_floors=True,
     )
@@ -1067,6 +1261,8 @@ def run_optimize(request: OptimizeRequest) -> OptimizeResponse:
         claimed_outgoing_successes=primary_sum.outgoing_successes,  # type: ignore[attr-defined]
         claimed_joint_successes=primary_sum.joint_successes,  # type: ignore[attr-defined]
         baseline_instances=request.instances,
+        events=events,
+        event_weights=event_weights,
     )
 
     base_snap = DesignSnapshot(
@@ -1163,7 +1359,9 @@ def _compute_used_area_by_layer(
                     f"Cannot convert uncalibrated polygon area in {geometry_unit!r} into mm^2"
                 )
             area_scale = _unit_scale(geometry_unit) ** 2
-            area_by_layer[layer.value] += sum(_poly_to_shapely(m.polygon).area for m in members) / area_scale
+            area_by_layer[layer.value] += (
+                sum(_poly_to_shapely(m.polygon).area for m in members) / area_scale
+            )
 
     return len(grouped), dict(area_by_layer)
 
@@ -1171,25 +1369,35 @@ def _compute_used_area_by_layer(
 def run_budget(request: BudgetRequest) -> BudgetResponse:
     """Execute POST /budget: evidence/digest gate, scarcity + bipartite bounds, per-layer Pareto frontier."""
     _ensure_evidence_and_digest(request, {"physical_budget", "illustrative_budget"})
-    events = _resolve_frozen_events(request.geometry, request.plan)
+    events, event_weights = _resolve_frozen_events_and_weights(request.geometry, request.plan)
 
-    base_caps = {rb.field: rb.max_copies for rb in request.process_profile.repetition_bounds}
-    for f in request.plan.required_fields:
-        base_caps.setdefault(f, len(request.geometry.cells))
+    base_caps = _scarcity_caps_for_profile(
+        request.geometry,
+        request.instances,
+        request.process_profile,
+        request.plan.required_fields,
+    )
 
     s_bound = compute_scarcity_bound(
         geometry=request.geometry,
         max_copies_by_field=base_caps,
         events=events,
+        weights=event_weights,
         target_joint_fraction=request.target_joint_fraction,
     )
-    m_bound = compute_bipartite_singleton_bound(request.geometry, request.process_profile.anchors)
+    m_bound = compute_bipartite_singleton_bound(
+        request.geometry,
+        request.process_profile.anchors,
+        profile_unit=request.process_profile.unit,
+    )
 
     if request.target_joint_fraction >= 1.0 and m_bound.unmatched_cell_ids:
         return BudgetResponse(
             scarcity_bound=s_bound,
             frontier=[],
-            assumptions=["Existing approved anchor sites and templates held fixed; only copy/area caps relaxed."],
+            assumptions=[
+                "Existing approved anchor sites and templates held fixed; only copy/area caps relaxed."
+            ],
             diagnostic_message=(
                 f"Target {request.target_joint_fraction * 100:.1f}% is impossible due to blocked sites: "
                 f"only {m_bound.max_matched_singletons}/{m_bound.total_singletons} pockets have eligible slots "
@@ -1203,7 +1411,10 @@ def run_budget(request: BudgetRequest) -> BudgetResponse:
         if i.review_state != ReviewState.REJECTED and i.permission != PlacementPermission.LOCKED
     ]
     base_groups = _group_baseline_movable(
-        base_movable, request.process_profile.anchors, geometry_unit=request.geometry.unit
+        base_movable,
+        request.process_profile.anchors,
+        geometry_unit=request.geometry.unit,
+        profile_unit=request.process_profile.unit,
     )
     base_block_count = len(base_groups)
 
@@ -1222,8 +1433,14 @@ def run_budget(request: BudgetRequest) -> BudgetResponse:
         for lk in (set(request.process_profile.area_limits_mm2) | set(max_tpl_area_by_layer))
     }
 
-    capped_max_extra = min(request.max_extra_copies, MAX_BUDGET_EXTRA_COPIES, max(0, len(request.process_profile.anchors)))
-    per_step_time_s = max(0.5, request.plan.limits.solver_time_limit_s / max(1, capped_max_extra + 1))
+    capped_max_extra = min(
+        request.max_extra_copies,
+        MAX_BUDGET_EXTRA_COPIES,
+        max(0, len(request.process_profile.anchors)),
+    )
+    per_step_time_s = max(
+        0.5, request.plan.limits.solver_time_limit_s / max(1, capped_max_extra + 1)
+    )
 
     frontier: list[BudgetFrontierPoint] = []
     best_joint_so_far = -1.0
@@ -1235,7 +1452,11 @@ def run_budget(request: BudgetRequest) -> BudgetResponse:
                 field=rb.field,
                 min_copies=rb.min_copies,
                 max_copies=rb.max_copies
-                + (extra if any(rb.field in t.fields for t in request.process_profile.text_templates) else 0),
+                + (
+                    extra
+                    if any(rb.field in t.fields for t in request.process_profile.text_templates)
+                    else 0
+                ),
             )
             for rb in request.process_profile.repetition_bounds
         ]
@@ -1254,6 +1475,7 @@ def run_budget(request: BudgetRequest) -> BudgetResponse:
             plan=request.plan,
             objective_mode=ObjectiveMode.STABLE_JOINT,
             events=events,
+            event_weights=event_weights,
             allow_relocation=request.allow_relocation,
             enforce_baseline_floors=True,
             min_joint_target_fraction=request.target_joint_fraction,
@@ -1282,6 +1504,7 @@ def run_budget(request: BudgetRequest) -> BudgetResponse:
             claimed_joint_successes=primary.joint_successes,  # type: ignore[attr-defined]
             baseline_instances=request.instances,
             events=events,
+            event_weights=event_weights,
         )
 
         j_frac = primary.joint_metrics.stable  # type: ignore[attr-defined]
@@ -1291,7 +1514,9 @@ def run_budget(request: BudgetRequest) -> BudgetResponse:
             best_out_so_far = max(best_out_so_far, o_frac)
 
             used_blocks, used_area_by_layer = _compute_used_area_by_layer(
-                sel_insts, request.process_profile.text_templates, geometry_unit=request.geometry.unit
+                sel_insts,
+                request.process_profile.text_templates,
+                geometry_unit=request.geometry.unit,
             )
             extra_blocks = max(0, used_blocks - base_block_count)
             # Per-layer extra area: static artwork slack can NEVER pay a coder-area deficit (Report p. 15)

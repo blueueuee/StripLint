@@ -5,6 +5,8 @@ from __future__ import annotations
 import io
 import json
 import math
+import time
+from collections import defaultdict
 from collections.abc import Sequence
 
 from PIL import Image
@@ -28,8 +30,8 @@ from backend.vision.types import (
     SemanticValidationResult,
     ViewTransformSpec,
 )
-from backend.vision.validation import validate_raw_extraction
-from shared.schemas.enums import ObservationState, PlacementPermission, ReviewState
+from backend.vision.validation import _analyze_field_consistency, validate_raw_extraction
+from shared.schemas.enums import FieldType, ObservationState, PlacementPermission, ReviewState
 from shared.schemas.models import Instance
 
 _RETRYABLE_TO_NEON_KINDS: frozenset[str] = frozenset(
@@ -43,8 +45,51 @@ _NON_FALLBACK_MESSAGE_MARKERS: tuple[str, ...] = (
     "unauthorized",
     "unauthenticated",
     "api key",
+    "cancel",
 )
 _CROP_MATCH_IOU_THRESHOLD = 0.20
+_MIN_REMAINING_DEADLINE_S = 0.5
+_MIN_CROP_TARGET_EXTENT_PX = 4.0
+
+_FIELD_CRITICALITY_RANK: dict[FieldType, int] = {
+    FieldType.BATCH: 0,
+    FieldType.EXPIRY: 1,
+    FieldType.STRENGTH: 2,
+    FieldType.NAME: 3,
+}
+_RECOVERABLE_ISSUE_TERMS: tuple[str, ...] = (
+    "glare",
+    "blur",
+    "crease",
+    "emboss",
+    "shadow",
+    "obscure",
+    "smudge",
+    "faded",
+    "wrinkle",
+    "reflect",
+    "fold",
+    "low resolution",
+    "focus",
+)
+_CUT_OFF_ISSUE_TERMS: tuple[str, ...] = (
+    "cut off",
+    "cutoff",
+    "cut-off",
+    "cut at",
+    "clipped",
+    "cropped",
+    "edge-truncated",
+    "edge truncated",
+    "truncated at",
+    "truncated",
+    "strip edge",
+    "border edge",
+    "frame border",
+    "outside strip",
+    "missing outside",
+    "sheared",
+)
 
 
 def _dedupe_issues(issues: Sequence[str]) -> list[str]:
@@ -96,22 +141,91 @@ def _can_fallback_on_operational_error(err: ModelOperationalError) -> bool:
     return not any(marker in lowered for marker in _NON_FALLBACK_MESSAGE_MARKERS)
 
 
+def _crop_recoverability_rank(inst: Instance, validation: SemanticValidationResult) -> int:
+    """Classify crop recoverability: 0=recoverable optical, 1=unknown, 2=physically missing/cut."""
+    if inst.observation_state == ObservationState.ABSENT:
+        return 2
+
+    cause = validation.truncation_classifications.get(inst.instance_id)
+    issue_lower = (inst.issue or "").lower()
+    if cause in (
+        "manufacturing_edge_truncated",
+        "photo_frame_clipped",
+        "dispensing_cut_truncated",
+        "absent",
+    ) or any(term in issue_lower for term in _CUT_OFF_ISSUE_TERMS):
+        return 2
+
+    if cause in ("glare_wrinkle_embossed", "low_resolution") or any(
+        term in issue_lower for term in _RECOVERABLE_ISSUE_TERMS
+    ):
+        return 0
+    return 1
+
+
+def _has_non_degenerate_polygon(inst: Instance) -> bool:
+    pts = inst.polygon.points
+    if len(pts) < 3:
+        return False
+    xs = [p.x for p in pts]
+    ys = [p.y for p in pts]
+    return (max(xs) - min(xs)) >= _MIN_CROP_TARGET_EXTENT_PX and (
+        max(ys) - min(ys)
+    ) >= _MIN_CROP_TARGET_EXTENT_PX
+
+
 def _select_uncertain_instance(
     validation: SemanticValidationResult,
 ) -> Instance | None:
-    """Pick the first uncertain instance eligible for a single targeted crop pass."""
+    """Deterministically rank uncertain instances and select the highest-value crop target.
+
+    Priority (lowest tuple wins):
+    1. Fields with ZERO clean ``VISIBLE`` alternatives on the strip (singleton loss risk).
+    2. Field criticality: ``BATCH`` -> ``EXPIRY`` -> ``STRENGTH`` -> ``NAME``.
+    3. Recoverability: optical glare/blur/crease (0) -> unknown (1) -> physically cut off (2).
+    4. Stable source index order.
+
+    Returns ``None`` when every eligible uncertain candidate is a redundant factory-cut
+    ``NAME`` repeat (at least one clean ``VISIBLE`` ``NAME`` already exists), saving the call.
+    """
     uncertain_ids = set(validation.uncertain_instance_ids)
+    visible_counts: dict[FieldType, int] = defaultdict(int)
     for inst in validation.instances:
         if (
-            inst.instance_id in uncertain_ids
-            or inst.observation_state
-            in (
-                ObservationState.UNREADABLE,
-                ObservationState.PARTIAL,
-            )
-        ) and len(inst.polygon.points) >= 3:
-            return inst
-    return None
+            inst.observation_state == ObservationState.VISIBLE
+            and inst.raw is not None
+            and inst.raw.strip()
+            and inst.review_state not in (ReviewState.REJECTED, ReviewState.BLOCKED_CONFLICT)
+            and inst.instance_id not in uncertain_ids
+        ):
+            visible_counts[inst.type] += 1
+
+    ranked: list[tuple[tuple[int, int, int, int], Instance, int]] = []
+    for idx, inst in enumerate(validation.instances):
+        is_uncertain = inst.instance_id in uncertain_ids or inst.observation_state in (
+            ObservationState.UNREADABLE,
+            ObservationState.PARTIAL,
+        )
+        if not is_uncertain or not _has_non_degenerate_polygon(inst):
+            continue
+
+        recoverability = _crop_recoverability_rank(inst, validation)
+        no_visible_alt = 0 if visible_counts[inst.type] == 0 else 1
+        criticality = _FIELD_CRITICALITY_RANK.get(inst.type, 9)
+        ranked.append(((no_visible_alt, criticality, recoverability, idx), inst, recoverability))
+
+    if not ranked:
+        return None
+
+    # Save the crop budget when every uncertain candidate is a redundant cut-edge NAME repeat.
+    if all(
+        inst.type == FieldType.NAME and visible_counts[FieldType.NAME] >= 1 and rec == 2
+        for _, inst, rec in ranked
+    ):
+        return None
+
+    ranked.sort(key=lambda item: item[0])
+    return ranked[0][1]
 
 
 def _build_targeted_crop(
@@ -191,19 +305,6 @@ def _polygon_centroid_inside_bbox(candidate: Instance, target: Instance) -> bool
     t_xs = [p.x for p in target.polygon.points]
     t_ys = [p.y for p in target.polygon.points]
     return min(t_xs) <= cx <= max(t_xs) and min(t_ys) <= cy <= max(t_ys)
-
-
-def _find_contradictory_fields(instances: Sequence[Instance]) -> list[str]:
-    """Return sorted field names with distinct visible raw values across occurrences."""
-    values_by_field: dict[str, set[str]] = {}
-    for inst in instances:
-        if inst.observation_state != ObservationState.VISIBLE or inst.raw is None:
-            continue
-        normalized = " ".join(inst.raw.split()).upper()
-        if not normalized:
-            continue
-        values_by_field.setdefault(inst.type.value, set()).add(normalized)
-    return sorted(field for field, vals in values_by_field.items() if len(vals) > 1)
 
 
 def _reconcile_crop_result(
@@ -294,9 +395,12 @@ class ExtractionRouter:
     2. Strict JSON parse + deterministic ``validate_raw_extraction``.
     3. Pass 2 (optional): at most 1 corrective retry with ``config.fallback_model``
        (``gemini-4-neon``) when validation fails or on ``refusal``/``empty_response``/
-       ``truncated_response`` (never on auth, permission, quota, billing, or timeout).
-    4. Optional targeted crop pass: at most 1 crop on a single uncertain instance with
-       exact ``ViewTransformSpec`` offset bookkeeping, never merging distinct repeats.
+       ``truncated_response`` (never on auth, permission, quota, billing, cancellation,
+       or timeout).
+    4. Optional targeted crop pass: at most 1 crop on the highest-priority uncertain
+       instance with exact ``ViewTransformSpec`` offset bookkeeping, never merging
+       distinct repeats. After a Pass 2 ``timeout``, bounded recovery uses
+       ``first_pass_model`` (``gemini-helium``) when deadline and call budget permit.
     """
 
     def __init__(
@@ -306,6 +410,12 @@ class ExtractionRouter:
     ) -> None:
         self._client = client
         self._config = config or VisionConfig()
+
+    def _compute_pass_timeout(self, pass_kind: PassKind, deadline: float) -> float | None:
+        remaining = deadline - time.monotonic()
+        if remaining <= _MIN_REMAINING_DEADLINE_S:
+            return None
+        return min(self._config.effective_timeout_for_pass(pass_kind), remaining)
 
     def _invoke_client(
         self,
@@ -318,6 +428,7 @@ class ExtractionRouter:
         prompt: str,
         response_schema: dict[str, object],
         thinking_level: str,
+        timeout_s: float,
         calls: list[ModelCallResult],
     ) -> tuple[ModelCallResult | None, ModelOperationalError | None]:
         secrets = (self._config.get_api_key_value(),) if self._config.get_api_key_value() else ()
@@ -333,7 +444,7 @@ class ExtractionRouter:
                 response_schema=response_schema,
                 thinking_level=thinking_level,
                 media_resolution=self._config.media_resolution,
-                timeout_s=self._config.request_timeout_s,
+                timeout_s=timeout_s,
             )
         except ModelOperationalError as exc:
             safe_msg = sanitize_error_message(str(exc), secrets=secrets)
@@ -382,6 +493,7 @@ class ExtractionRouter:
         enable_targeted_crop: bool = True,
     ) -> RouterOutcome:
         """Execute bounded extraction and deterministic validation for one view."""
+        deadline = time.monotonic() + self._config.total_extract_deadline_s
         response_schema = build_extraction_json_schema()
         allowed_views = frozenset({view_spec.view_id})
         max_total_calls = self._config.max_total_calls_per_extract
@@ -393,6 +505,19 @@ class ExtractionRouter:
         # ------------------------------------------------------------------
         # Pass 1: gemini-helium (max 1 call per view)
         # ------------------------------------------------------------------
+        pass1_timeout = self._compute_pass_timeout("first_pass", deadline)
+        if pass1_timeout is None:
+            return RouterOutcome(
+                instances=[],
+                model_used=self._config.first_pass_model,
+                fallback_triggered=False,
+                targeted_crop_used=False,
+                unresolved_issues=["Total extraction deadline exhausted before Pass 1."],
+                manual_review_required=True,
+                calls=calls,
+                crop_refs={},
+            )
+
         pass1_prompt = build_extraction_prompt(view_spec.view_id, pass_kind="first_pass")
         pass1_call, pass1_err = self._invoke_client(
             model_id=self._config.first_pass_model,
@@ -403,6 +528,7 @@ class ExtractionRouter:
             prompt=pass1_prompt,
             response_schema=response_schema,
             thinking_level=self._config.first_pass_thinking_level,
+            timeout_s=pass1_timeout,
             calls=calls,
         )
 
@@ -440,19 +566,21 @@ class ExtractionRouter:
                 )
                 pass1_issues.extend(pass1_validation.blockers)
                 pass1_issues.extend(pass1_validation.issues)
+                pass1_issues.extend(pass1_validation.name_alias_warnings)
                 need_neon = (
-                    (not pass1_validation.valid)
-                    or pass1_validation.needs_fallback
+                    pass1_validation.needs_fallback
+                    or bool(pass1_validation.blockers)
                     or (not pass1_validation.instances)
                 )
 
         active_validation: SemanticValidationResult | None = pass1_validation
         model_used = self._config.first_pass_model
         fallback_triggered = False
-        pass2_non_retryable_error = False
+        allow_crop_after_pass2 = True
+        pass2_timed_out = False
 
         # ------------------------------------------------------------------
-        # Pass 2: gemini-4-neon corrective retry (at most 1 retry, budget permitting)
+        # Pass 2: gemini-4-neon corrective retry (at most 1 retry, budget & deadline permitting)
         # ------------------------------------------------------------------
         if (
             need_neon
@@ -460,74 +588,91 @@ class ExtractionRouter:
             and self._config.max_corrective_retries >= 1
             and len(calls) < max_total_calls
         ):
-            fallback_triggered = True
-            pass2_prompt = build_extraction_prompt(
-                view_spec.view_id,
-                pass_kind="neon_retry",
-                issues_to_fix=pass1_issues,
-            )
-            pass2_call, pass2_err = self._invoke_client(
-                model_id=self._config.fallback_model,
-                image_bytes=image_bytes,
-                mime_type=mime_type,
-                view_id=view_spec.view_id,
-                pass_kind="neon_retry",
-                prompt=pass2_prompt,
-                response_schema=response_schema,
-                thinking_level=self._config.fallback_thinking_level,
-                calls=calls,
-            )
-
-            if pass2_err is not None:
-                if not _can_fallback_on_operational_error(pass2_err):
-                    pass2_non_retryable_error = True
+            pass2_timeout = self._compute_pass_timeout("neon_retry", deadline)
+            if pass2_timeout is None:
                 unresolved_issues.extend(pass1_issues)
                 unresolved_issues.append(
-                    f"Pass 2 operational error ({pass2_err.kind}): {pass2_err}"
+                    "Total extraction deadline exhausted before Pass 2 fallback retry."
                 )
-                if active_validation is None:
-                    model_used = self._config.fallback_model
-            elif pass2_call is not None:
-                payload2, parse_errors2 = _parse_strict_payload(pass2_call)
-                if payload2 is None:
+                allow_crop_after_pass2 = False
+            else:
+                fallback_triggered = True
+                pass2_prompt = build_extraction_prompt(
+                    view_spec.view_id,
+                    pass_kind="neon_retry",
+                    issues_to_fix=pass1_issues,
+                )
+                pass2_call, pass2_err = self._invoke_client(
+                    model_id=self._config.fallback_model,
+                    image_bytes=image_bytes,
+                    mime_type=mime_type,
+                    view_id=view_spec.view_id,
+                    pass_kind="neon_retry",
+                    prompt=pass2_prompt,
+                    response_schema=response_schema,
+                    thinking_level=self._config.fallback_thinking_level,
+                    timeout_s=pass2_timeout,
+                    calls=calls,
+                )
+
+                if pass2_err is not None:
+                    # Only a Pass 2 timeout may proceed to a bounded fast Helium crop;
+                    # credentials, permission, quota, billing, cancellation, or refusal never crop.
+                    pass2_timed_out = pass2_err.kind == "timeout"
+                    allow_crop_after_pass2 = pass2_timed_out
                     unresolved_issues.extend(pass1_issues)
-                    unresolved_issues.extend(parse_errors2)
-                    if active_validation is None or not active_validation.instances:
-                        model_used = self._config.fallback_model
-                else:
-                    pass2_validation = validate_raw_extraction(
-                        payload2,
-                        view_spec,
-                        allowed_views,
-                        config=self._config,
-                        seed_prefix="inst-p2",
+                    unresolved_issues.append(
+                        f"Pass 2 operational error ({pass2_err.kind}): {pass2_err}"
                     )
-                    if (
-                        pass2_validation.valid
-                        and not pass2_validation.needs_fallback
-                        and bool(pass2_validation.instances)
-                    ):
-                        active_validation = pass2_validation
+                    if active_validation is None:
                         model_used = self._config.fallback_model
-                        unresolved_issues = list(pass2_validation.issues)
+                elif pass2_call is not None:
+                    payload2, parse_errors2 = _parse_strict_payload(pass2_call)
+                    if payload2 is None:
+                        unresolved_issues.extend(pass1_issues)
+                        unresolved_issues.extend(parse_errors2)
+                        if active_validation is None or not active_validation.instances:
+                            model_used = self._config.fallback_model
                     else:
-                        # Choose the richer valid-evidence set and emit matching issue IDs
-                        p1_count = len(pass1_validation.instances) if pass1_validation else 0
-                        p2_count = len(pass2_validation.instances)
-                        if (p2_count >= p1_count and p2_count > 0) or pass1_validation is None:
+                        pass2_validation = validate_raw_extraction(
+                            payload2,
+                            view_spec,
+                            allowed_views,
+                            config=self._config,
+                            seed_prefix="inst-p2",
+                        )
+                        if (
+                            pass2_validation.valid
+                            and not pass2_validation.needs_fallback
+                            and bool(pass2_validation.instances)
+                        ):
                             active_validation = pass2_validation
                             model_used = self._config.fallback_model
-                            unresolved_issues.extend(pass2_validation.blockers)
-                            unresolved_issues.extend(pass2_validation.issues)
-                            if not unresolved_issues:
-                                unresolved_issues.extend(pass1_issues)
+                            unresolved_issues = [
+                                *pass2_validation.issues,
+                                *pass2_validation.name_alias_warnings,
+                            ]
                         else:
-                            # Keep Pass 1's richer instances AND Pass 1's matching issue IDs
-                            unresolved_issues.extend(pass1_validation.blockers)
-                            unresolved_issues.extend(pass1_validation.issues)
-                            if not unresolved_issues:
+                            # Choose the richer valid-evidence set and emit matching issue IDs
+                            p1_count = len(pass1_validation.instances) if pass1_validation else 0
+                            p2_count = len(pass2_validation.instances)
+                            if (p2_count >= p1_count and p2_count > 0) or pass1_validation is None:
+                                active_validation = pass2_validation
+                                model_used = self._config.fallback_model
                                 unresolved_issues.extend(pass2_validation.blockers)
                                 unresolved_issues.extend(pass2_validation.issues)
+                                unresolved_issues.extend(pass2_validation.name_alias_warnings)
+                                if not unresolved_issues:
+                                    unresolved_issues.extend(pass1_issues)
+                            else:
+                                # Keep Pass 1's richer instances AND Pass 1's matching issue IDs
+                                unresolved_issues.extend(pass1_validation.blockers)
+                                unresolved_issues.extend(pass1_validation.issues)
+                                unresolved_issues.extend(pass1_validation.name_alias_warnings)
+                                if not unresolved_issues:
+                                    unresolved_issues.extend(pass2_validation.blockers)
+                                    unresolved_issues.extend(pass2_validation.issues)
+                                    unresolved_issues.extend(pass2_validation.name_alias_warnings)
         else:
             unresolved_issues.extend(pass1_issues)
 
@@ -545,7 +690,7 @@ class ExtractionRouter:
                     remaining_uncertain_ids.add(inst.instance_id)
 
         # ------------------------------------------------------------------
-        # Optional Pass 3: Targeted crop (at most 1 per design, budget permitting)
+        # Optional Pass 3: Targeted crop (at most 1 per design, budget & deadline permitting)
         # ------------------------------------------------------------------
         targeted_crop_used = False
         crop_validation_clean = False
@@ -553,97 +698,115 @@ class ExtractionRouter:
         cropped_target_id: str | None = None
         if (
             enable_targeted_crop
-            and not pass2_non_retryable_error
+            and allow_crop_after_pass2
             and self._config.max_targeted_crop_passes >= 1
             and len(calls) < max_total_calls
             and active_validation is not None
         ):
             target_inst = _select_uncertain_instance(active_validation)
             if target_inst is not None:
-                crop_bundle = _build_targeted_crop(image_bytes, mime_type, view_spec, target_inst)
-                if crop_bundle is not None:
-                    crop_id, crop_bytes, crop_view_spec = crop_bundle
-                    crop_refs[crop_id] = crop_bytes
-                    targeted_crop_used = True
-                    cropped_target_id = target_inst.instance_id
+                crop_timeout = self._compute_pass_timeout("targeted_crop", deadline)
+                if crop_timeout is None:
+                    unresolved_issues.append(
+                        "Total extraction deadline exhausted before Pass 3 targeted crop."
+                    )
+                else:
+                    crop_bundle = _build_targeted_crop(
+                        image_bytes, mime_type, view_spec, target_inst
+                    )
+                    if crop_bundle is not None:
+                        crop_id, crop_bytes, crop_view_spec = crop_bundle
+                        crop_refs[crop_id] = crop_bytes
+                        targeted_crop_used = True
+                        cropped_target_id = target_inst.instance_id
 
-                    crop_model = (
-                        self._config.fallback_model
-                        if (fallback_triggered and allow_fallback_neon)
-                        else self._config.first_pass_model
-                    )
-                    crop_thinking = (
-                        self._config.fallback_thinking_level
-                        if crop_model == self._config.fallback_model
-                        else self._config.first_pass_thinking_level
-                    )
-                    crop_hint = (
-                        f"Field type hint: {target_inst.type.value}; "
-                        f"previous observation was {target_inst.observation_state.value}"
-                    )
-                    crop_prompt = build_extraction_prompt(
-                        crop_id,
-                        pass_kind="targeted_crop",
-                        crop_hint=crop_hint,
-                    )
-                    crop_call, crop_err = self._invoke_client(
-                        model_id=crop_model,
-                        image_bytes=crop_bytes,
-                        mime_type=mime_type,
-                        view_id=crop_id,
-                        pass_kind="targeted_crop",
-                        prompt=crop_prompt,
-                        response_schema=response_schema,
-                        thinking_level=crop_thinking,
-                        calls=calls,
-                    )
-
-                    crop_validation: SemanticValidationResult | None = None
-                    if crop_err is not None:
-                        unresolved_issues.append(
-                            f"Targeted crop operational error ({crop_err.kind}): {crop_err}"
+                        # After a Pass 2 timeout, recover quickly on first_pass_model (Helium).
+                        use_fallback_for_crop = (
+                            fallback_triggered and allow_fallback_neon and not pass2_timed_out
                         )
-                    elif crop_call is not None:
-                        crop_payload, crop_parse_errors = _parse_strict_payload(crop_call)
-                        if crop_payload is None:
-                            unresolved_issues.extend(crop_parse_errors)
-                        else:
-                            crop_validation = validate_raw_extraction(
-                                crop_payload,
-                                crop_view_spec,
-                                frozenset({crop_id}),
-                                config=self._config,
-                                seed_prefix="inst-crop",
-                            )
-                            unresolved_issues.extend(crop_validation.blockers)
-                            unresolved_issues.extend(crop_validation.issues)
-                            crop_validation_clean = (
-                                crop_validation.valid
-                                and not crop_validation.blockers
-                                and not crop_validation.issues
-                                and not crop_validation.prompt_injection_detected
-                                and not crop_validation.needs_fallback
-                            )
+                        crop_model = (
+                            self._config.fallback_model
+                            if use_fallback_for_crop
+                            else self._config.first_pass_model
+                        )
+                        crop_thinking = (
+                            self._config.fallback_thinking_level
+                            if use_fallback_for_crop
+                            else self._config.first_pass_thinking_level
+                        )
+                        crop_hint = (
+                            f"Field type hint: {target_inst.type.value}; "
+                            f"previous observation was {target_inst.observation_state.value}"
+                        )
+                        crop_prompt = build_extraction_prompt(
+                            crop_id,
+                            pass_kind="targeted_crop",
+                            crop_hint=crop_hint,
+                        )
+                        crop_call, crop_err = self._invoke_client(
+                            model_id=crop_model,
+                            image_bytes=crop_bytes,
+                            mime_type=mime_type,
+                            view_id=crop_id,
+                            pass_kind="targeted_crop",
+                            prompt=crop_prompt,
+                            response_schema=response_schema,
+                            thinking_level=crop_thinking,
+                            timeout_s=crop_timeout,
+                            calls=calls,
+                        )
 
-                    instances, target_resolved = _reconcile_crop_result(
-                        instances,
-                        target_inst,
-                        crop_id,
-                        crop_validation,
-                    )
-                    if target_resolved:
-                        remaining_uncertain_ids.discard(target_inst.instance_id)
+                        crop_validation: SemanticValidationResult | None = None
+                        if crop_err is not None:
+                            unresolved_issues.append(
+                                f"Targeted crop operational error ({crop_err.kind}): {crop_err}"
+                            )
+                        elif crop_call is not None:
+                            crop_payload, crop_parse_errors = _parse_strict_payload(crop_call)
+                            if crop_payload is None:
+                                unresolved_issues.extend(crop_parse_errors)
+                            else:
+                                crop_validation = validate_raw_extraction(
+                                    crop_payload,
+                                    crop_view_spec,
+                                    frozenset({crop_id}),
+                                    config=self._config,
+                                    seed_prefix="inst-crop",
+                                )
+                                unresolved_issues.extend(crop_validation.blockers)
+                                unresolved_issues.extend(crop_validation.issues)
+                                crop_validation_clean = (
+                                    crop_validation.valid
+                                    and not crop_validation.blockers
+                                    and not crop_validation.issues
+                                    and not crop_validation.prompt_injection_detected
+                                    and not crop_validation.needs_fallback
+                                )
 
-        post_crop_contradictions = _find_contradictory_fields(instances)
-        for field_name in post_crop_contradictions:
-            unresolved_issues.append(
-                f"Contradictory {field_name} values detected across repeated physical occurrences."
-            )
+                        instances, target_resolved = _reconcile_crop_result(
+                            instances,
+                            target_inst,
+                            crop_id,
+                            crop_validation,
+                        )
+                        if target_resolved:
+                            remaining_uncertain_ids.discard(target_inst.instance_id)
+
+        (
+            post_crop_contradictions,
+            post_crop_blockers,
+            post_crop_alias_warnings,
+        ) = _analyze_field_consistency(instances)
+        unresolved_issues.extend(post_crop_blockers)
+        unresolved_issues.extend(post_crop_alias_warnings)
 
         # ------------------------------------------------------------------
         # Honest manual-review determination
         # ------------------------------------------------------------------
         deduped_issues = _dedupe_issues(unresolved_issues)
+        has_alias_warnings = (
+            active_validation is not None and bool(active_validation.name_alias_warnings)
+        ) or bool(post_crop_alias_warnings)
         has_blockers = (
             active_validation is None
             or bool(active_validation.blockers)
@@ -669,6 +832,7 @@ class ExtractionRouter:
             and not active_validation.contradictory_fields
             and not active_validation.duplicate_pairs
             and not active_validation.prompt_injection_detected
+            and not has_alias_warnings
             and not post_crop_contradictions
             and not has_uncertain
             and not non_target_issues
@@ -681,6 +845,7 @@ class ExtractionRouter:
                 or still_invalid
                 or still_needs_fallback
                 or has_uncertain
+                or has_alias_warnings
                 or bool(deduped_issues)
                 or (not instances)
             )

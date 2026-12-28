@@ -72,7 +72,9 @@ def compute_robustness_from_matrix(
     for sid, row in scenario_outcomes.items():
         if len(row) != num_events:
             raise ValueError(f"Scenario {sid!r} length {len(row)} != weights length {num_events}")
-        c_per_u[sid] = sum(w * (1.0 if b else 0.0) for w, b in zip(weights, row, strict=True)) / w_sum
+        c_per_u[sid] = (
+            sum(w * (1.0 if b else 0.0) for w, b in zip(weights, row, strict=True)) / w_sum
+        )
 
     mean_val = sum(c_per_u.values()) / len(sids)
     worst_val = min(c_per_u.values())
@@ -114,12 +116,15 @@ class _PieceEvaluatorCache:
         scenarios: Sequence[JointScenario],
         required_fields: Sequence[FieldType],
         process_profile: ProcessProfile | None = None,
-        shared_poly_cache: dict[tuple[str, tuple[str, ...], tuple[str, ...]], tuple[object, object]] | None = None,
+        shared_poly_cache: dict[tuple[str, tuple[str, ...], tuple[str, ...]], tuple[object, object]]
+        | None = None,
     ) -> None:
         self.geometry = geometry
         self.required_fields = list(required_fields)
         self.clearance_um = process_profile.clearance_um if process_profile is not None else 0
-        self.repeat_pitch_mm = process_profile.repeat_pitch_mm if process_profile is not None else None
+        self.repeat_pitch_mm = (
+            process_profile.repeat_pitch_mm if process_profile is not None else None
+        )
         self.mandatory_prefixes: dict[FieldType, str] = {}
         if process_profile is not None:
             for tpl in process_profile.text_templates:
@@ -129,6 +134,8 @@ class _PieceEvaluatorCache:
         self.seam_cells: dict[str, tuple[str, str]] = {
             s.seam_id: (s.cell_a, s.cell_b) for s in geometry.seam_polylines
         }
+        self.has_default_loss: bool = geometry.default_loss_band > 0.0
+        self.has_pre_existing_edges: bool = bool(geometry.pre_existing_edges)
         self.seam_nonzero: set[str] = {
             s.seam_id
             for s in geometry.seam_polylines
@@ -141,12 +148,16 @@ class _PieceEvaluatorCache:
             for u in scenarios
         }
         self.scenarios_by_id: dict[str, JointScenario] = {u.scenario_id: u for u in scenarios}
-        self._poly_cache: dict[tuple[str, tuple[str, ...], tuple[str, ...]], tuple[object, object]] = (
-            shared_poly_cache if shared_poly_cache is not None else {}
-        )
-        self._comp_cache: dict[tuple[str, tuple[str, ...], tuple[str, ...], ComponentRole], ComponentOutcome] = {}
+        self._poly_cache: dict[
+            tuple[str, tuple[str, ...], tuple[str, ...]], tuple[object, object]
+        ] = shared_poly_cache if shared_poly_cache is not None else {}
+        self._comp_cache: dict[
+            tuple[str, tuple[str, ...], tuple[str, ...], ComponentRole], ComponentOutcome
+        ] = {}
 
-    def _get_polys(self, scenario_id: str, cells: tuple[str, ...], relevant_cuts: tuple[str, ...]) -> tuple[object, object]:
+    def _get_polys(
+        self, scenario_id: str, cells: tuple[str, ...], relevant_cuts: tuple[str, ...]
+    ) -> tuple[object, object]:
         u = self.scenarios_by_id[scenario_id]
         key = (scenario_id, cells, relevant_cuts)
         cached = self._poly_cache.get(key)
@@ -160,7 +171,7 @@ class _PieceEvaluatorCache:
                 relevant_cuts,
                 extra_seam_loss_mm=u.seam_loss_band,
             )
-            if relevant_cuts
+            if (relevant_cuts or self.has_pre_existing_edges or u.seam_loss_band != 0.0)
             else unclipped
         )
         pair = (retained, unclipped)
@@ -175,7 +186,7 @@ class _PieceEvaluatorCache:
         role: ComponentRole,
     ) -> ComponentOutcome:
         u = self.scenarios_by_id[scenario_id]
-        has_loss = u.seam_loss_band > 0.0 or bool(self.seam_nonzero)
+        has_loss = u.seam_loss_band > 0.0 or self.has_default_loss or bool(self.seam_nonzero)
         if has_loss:
             cset = set(cells)
             relevant_cuts = tuple(
@@ -209,7 +220,9 @@ class _PieceEvaluatorCache:
         return comp
 
     def eval_event(self, scenario_id: str, ev: SeparationEventSpec) -> EventOutcome:
-        out_comp = self.eval_piece(scenario_id, ev.outgoing_cells, ev.cut_seam_ids, ComponentRole.OUTGOING)
+        out_comp = self.eval_piece(
+            scenario_id, ev.outgoing_cells, ev.cut_seam_ids, ComponentRole.OUTGOING
+        )
         stock_comps = [
             self.eval_piece(scenario_id, sc, ev.cut_seam_ids, ComponentRole.STOCK)
             for sc in ev.stock_components
@@ -306,7 +319,9 @@ def _summarize_population(
             singleton_total=len(single_events),
             outgoing_metrics=out_metrics,
             joint_metrics=joint_metrics,
-            unknown_field_rate=(unknown_fields / total_eval_fields if total_eval_fields > 0 else 0.0),
+            unknown_field_rate=(
+                unknown_fields / total_eval_fields if total_eval_fields > 0 else 0.0
+            ),
             sampled=sampled,
         ),
         stable_out_by_evt,
@@ -341,7 +356,9 @@ def compute_triage_queue(
     if not uncertain:
         return []
 
-    ev_list = list(events) if events is not None else enumerate_connected_events(geometry, max_events=500)
+    ev_list = (
+        list(events) if events is not None else enumerate_connected_events(geometry, max_events=500)
+    )
     protected = protected_event_ids or {
         ev.event_id for ev in ev_list if len(ev.outgoing_cells) in (1, 2)
     }
@@ -388,14 +405,34 @@ def compute_triage_queue(
                     _resolve_variant(om, keep=flag)
                     for om, flag in zip(other_members, ctx, strict=True)
                 ]
-                inst_off = [*fixed_confirmed, *other_uncertain_absent, *ctx_instances, _resolve_variant(target, False)]
-                inst_on = [*fixed_confirmed, *other_uncertain_absent, *ctx_instances, _resolve_variant(target, True)]
+                inst_off = [
+                    *fixed_confirmed,
+                    *other_uncertain_absent,
+                    *ctx_instances,
+                    _resolve_variant(target, False),
+                ]
+                inst_on = [
+                    *fixed_confirmed,
+                    *other_uncertain_absent,
+                    *ctx_instances,
+                    _resolve_variant(target, True),
+                ]
 
                 cache_off = _PieceEvaluatorCache(
-                    geometry, inst_off, scenarios, required_fields, process_profile, shared_poly_cache=shared_polys
+                    geometry,
+                    inst_off,
+                    scenarios,
+                    required_fields,
+                    process_profile,
+                    shared_poly_cache=shared_polys,
                 )
                 cache_on = _PieceEvaluatorCache(
-                    geometry, inst_on, scenarios, required_fields, process_profile, shared_poly_cache=shared_polys
+                    geometry,
+                    inst_on,
+                    scenarios,
+                    required_fields,
+                    process_profile,
+                    shared_poly_cache=shared_polys,
                 )
 
                 j_flips = 0
@@ -425,7 +462,11 @@ def compute_triage_queue(
                 max_field_flips = max(max_field_flips, f_flips)
 
             is_blocker = target.review_state == ReviewState.BLOCKED_CONFLICT
-            linked = [om.instance_id for om in other_members] if len(other_members) > 0 and max_joint_flips > 0 else []
+            linked = (
+                [om.instance_id for om in other_members]
+                if len(other_members) > 0 and max_joint_flips > 0
+                else []
+            )
             sort_key = (
                 0 if is_blocker else 1,
                 0 if hits_protected else 1,
@@ -468,7 +509,11 @@ def compute_design_delta(
         if mode == ExecutionMode.RECTANGULAR:
             ev_list = enumerate_rectangular_events(baseline.geometry)
         else:
-            cap = plan.limits.max_events_interactive if mode in (ExecutionMode.SAMPLED, ExecutionMode.STREAMED) else None
+            cap = (
+                plan.limits.max_events_interactive
+                if mode in (ExecutionMode.SAMPLED, ExecutionMode.STREAMED)
+                else None
+            )
             ev_list = enumerate_connected_events(baseline.geometry, max_events=cap)
     weights = [plan.event_weights.get(ev.event_id, 1.0) for ev in ev_list]
 
@@ -496,12 +541,19 @@ def compute_design_delta(
 
     out_lost = sorted(eid for eid, b in out_base.items() if b and not out_cand.get(eid, False))
     out_gained = sorted(eid for eid, b in out_cand.items() if b and not out_base.get(eid, False))
-    joint_lost = sorted(eid for eid, b in joint_base.items() if b and not joint_cand.get(eid, False))
-    joint_gained = sorted(eid for eid, b in joint_cand.items() if b and not joint_base.get(eid, False))
+    joint_lost = sorted(
+        eid for eid, b in joint_base.items() if b and not joint_cand.get(eid, False)
+    )
+    joint_gained = sorted(
+        eid for eid, b in joint_cand.items() if b and not joint_base.get(eid, False)
+    )
 
     floors = plan.baseline_floors
     rejections: list[str] = []
-    if floors.protect_outgoing_overall and sum_cand.outgoing_successes < sum_base.outgoing_successes:
+    if (
+        floors.protect_outgoing_overall
+        and sum_cand.outgoing_successes < sum_base.outgoing_successes
+    ):
         rejections.append(
             f"Outgoing coverage regressed from {sum_base.outgoing_successes}/{sum_base.total_events} "
             f"to {sum_cand.outgoing_successes}/{sum_cand.total_events}"
@@ -535,11 +587,15 @@ def compute_design_delta(
         )
 
     base_counts = {
-        f.value: sum(1 for i in baseline.instances if i.type == f and i.review_state != ReviewState.REJECTED)
+        f.value: sum(
+            1 for i in baseline.instances if i.type == f and i.review_state != ReviewState.REJECTED
+        )
         for f in plan.required_fields
     }
     cand_counts = {
-        f.value: sum(1 for i in candidate.instances if i.type == f and i.review_state != ReviewState.REJECTED)
+        f.value: sum(
+            1 for i in candidate.instances if i.type == f and i.review_state != ReviewState.REJECTED
+        )
         for f in plan.required_fields
     }
     extra_copies = {k: max(0, cand_counts[k] - base_counts[k]) for k in base_counts}
@@ -643,7 +699,11 @@ def run_audit(request: AuditRequest) -> AuditResponse:
     triage_events = (
         all_conn_events[:300]
         if all_conn_events
-        else (enumerate_rectangular_events(request.geometry) if mode == ExecutionMode.RECTANGULAR else None)
+        else (
+            enumerate_rectangular_events(request.geometry)
+            if mode == ExecutionMode.RECTANGULAR
+            else None
+        )
     )
     triage = compute_triage_queue(
         geometry=request.geometry,

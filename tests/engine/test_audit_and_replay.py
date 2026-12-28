@@ -43,7 +43,14 @@ def _rect(x0: float, y0: float, x1: float, y1: float) -> Polygon2D:
 
 class TestWorkedPopulationSensitivityAndDeltas:
     @pytest.mark.parametrize(
-        ("code", "expected_rect", "expected_conn", "expected_stock", "expected_pairs", "expected_singles"),
+        (
+            "code",
+            "expected_rect",
+            "expected_conn",
+            "expected_stock",
+            "expected_pairs",
+            "expected_singles",
+        ),
         [
             ("CG", (27, 19), (247, 48), (69, 48), 6, 2),
             ("CH", None, (248, 50), None, 5, 2),
@@ -125,21 +132,27 @@ class TestWorkedPopulationSensitivityAndDeltas:
 
 
 class TestRobustnessTriageAndValidation:
-    def test_rotating_failure_matrix_2_3_worst_0_3_stable_and_monotonicity_report_p13_p22(self) -> None:
+    def test_rotating_failure_matrix_2_3_worst_0_3_stable_and_monotonicity_report_p13_p22(
+        self,
+    ) -> None:
         # Offset A: [1, 1, 0], Offset B: [0, 1, 1], Offset C: [1, 0, 1]
         matrix = {
             "off-A": [1, 1, 0],
             "off-B": [0, 1, 1],
             "off-C": [1, 0, 1],
         }
-        metrics = compute_robustness_from_matrix(matrix, weights=[1.0, 1.0, 1.0], nominal_id="off-A")
+        metrics = compute_robustness_from_matrix(
+            matrix, weights=[1.0, 1.0, 1.0], nominal_id="off-A"
+        )
         assert metrics.mean == pytest.approx(2 / 3)
         assert metrics.worst == pytest.approx(2 / 3)
         assert metrics.stable == pytest.approx(0.0)
         assert metrics.nominal == pytest.approx(2 / 3)
 
         # Identical scenarios -> identical stable & mean; adding a scenario never increases stable
-        m_one = compute_robustness_from_matrix({"s1": [1, 1, 0], "s2": [1, 1, 0]}, weights=[1.0, 1.0, 1.0])
+        m_one = compute_robustness_from_matrix(
+            {"s1": [1, 1, 0], "s2": [1, 1, 0]}, weights=[1.0, 1.0, 1.0]
+        )
         assert m_one.stable == pytest.approx(m_one.mean)
         m_added = compute_robustness_from_matrix(
             {"s1": [1, 1, 0], "s2": [1, 1, 0], "s3": [0, 1, 1]},
@@ -255,15 +268,23 @@ class TestRobustnessTriageAndValidation:
         assert by_id["a-exp-unc-1"].priority_rank < by_id["b-e-redundant-unc"].priority_rank
         assert by_id["a-exp-unc-2"].priority_rank < by_id["b-e-redundant-unc"].priority_rank
 
-    def test_validate_design_evidence_gating_and_contradiction_blockers_report_p23_p30(self) -> None:
+    def test_validate_design_evidence_gating_and_contradiction_blockers_report_p23_p30(
+        self,
+    ) -> None:
         cg = build_canonical_2x5_design("CG")
         photo_rev = cg.revision.derive(
             unit="normalized",
             scale_evidence="uncalibrated_photo",
             evidence_level=EvidenceLevel.PHOTO_AUDIT,
         )
+        photo_geom = cg.geometry.model_copy(update={"unit": "normalized"})
         v_photo = validate_design(
-            ValidateRequest(revision=photo_rev, geometry=cg.geometry, instances=cg.instances, process_profile=None)
+            ValidateRequest(
+                revision=photo_rev,
+                geometry=photo_geom,
+                instances=cg.instances,
+                process_profile=None,
+            )
         )
         assert v_photo.valid is True
         assert v_photo.allowed_evidence_level == EvidenceLevel.PHOTO_AUDIT
@@ -295,7 +316,9 @@ class TestSequentialReplayAndReachability:
         trace = ReplayTraceSpec(
             trace_id="report-p12",
             steps=[
-                ReplayStepSpec(parent_component_cells=list("ABCDEFGHIJ"), outgoing_cells=list("ABC")),
+                ReplayStepSpec(
+                    parent_component_cells=list("ABCDEFGHIJ"), outgoing_cells=list("ABC")
+                ),
                 ReplayStepSpec(parent_component_cells=list("DEFGHIJ"), outgoing_cells=list("FG")),
                 ReplayStepSpec(parent_component_cells=list("DEHIJ"), outgoing_cells=list("DEIJ")),
                 ReplayStepSpec(parent_component_cells=["H"], outgoing_cells=["H"]),
@@ -303,7 +326,13 @@ class TestSequentialReplayAndReachability:
         )
 
         res_cg = run_replay(
-            ReplayRequest(revision=cg.revision, geometry=cg.geometry, instances=cg.instances, plan=plan, traces=[trace])
+            ReplayRequest(
+                revision=cg.revision,
+                geometry=cg.geometry,
+                instances=cg.instances,
+                plan=plan,
+                traces=[trace],
+            )
         ).results[0]
         assert [s.outgoing_complete for s in res_cg.steps] == [True, True, False, False]
         assert [s.incomplete_stock_units for s in res_cg.steps] == [0, 5, 1, 0]
@@ -318,7 +347,13 @@ class TestSequentialReplayAndReachability:
 
         # On CH: step 2 outgoing FG fails, while H keeps stock complete through step 3!
         res_ch = run_replay(
-            ReplayRequest(revision=ch.revision, geometry=ch.geometry, instances=ch.instances, plan=plan, traces=[trace])
+            ReplayRequest(
+                revision=ch.revision,
+                geometry=ch.geometry,
+                instances=ch.instances,
+                plan=plan,
+                traces=[trace],
+            )
         ).results[0]
         assert [s.outgoing_complete for s in res_ch.steps] == [True, False, False, True]
         assert res_ch.steps[1].stock_complete is True

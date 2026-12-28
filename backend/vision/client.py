@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import re
@@ -147,6 +148,8 @@ def _classify_text_to_kind(text: str, status_code: int | None = None) -> Operati
         for tok in ("unsupported model", "model not found", "unknown model", "not found")
     ):
         return "unsupported_model"
+    if status_code == 499 or "cancel" in lowered:
+        return "cancelled"
     if any(tok in lowered for tok in ("safety", "prohibited", "refus", "policy", "blocked")):
         return "refusal"
     if any(tok in lowered for tok in ("timed out", "timeout", "deadline exceeded")):
@@ -157,11 +160,11 @@ def _classify_text_to_kind(text: str, status_code: int | None = None) -> Operati
 
 
 def classify_sdk_exception(
-    exc: Exception,
+    exc: BaseException,
     *,
     secrets: Sequence[str] = (),
 ) -> ModelOperationalError:
-    """Convert any SDK, HTTP, or transport exception into a sanitized ``ModelOperationalError``."""
+    """Convert any SDK, HTTP, cancellation, or transport exception into a sanitized ``ModelOperationalError``."""
     if isinstance(exc, ModelOperationalError):
         return ModelOperationalError(
             sanitize_error_message(str(exc), secrets=secrets),
@@ -178,6 +181,19 @@ def classify_sdk_exception(
 
     raw_text = str(exc)
     safe_msg = sanitize_error_message(raw_text, secrets=secrets)
+
+    if (
+        isinstance(exc, asyncio.CancelledError)
+        or cls_name == "CancelledError"
+        or "Cancelled" in cls_name
+        or status_code == 499
+        or "cancel" in raw_text.lower()
+    ):
+        return ModelOperationalError(
+            f"Gemini request cancelled: {safe_msg}",
+            kind="cancelled",
+            retryable=False,
+        )
 
     if (
         isinstance(exc, (TimeoutError, httpx.TimeoutException))
@@ -362,8 +378,11 @@ class LiveGeminiVisionClient:
                     "schema": response_schema,
                 },
                 generation_config={"thinking_level": thinking_level},
+                # google-genai 3.12.0 InteractionsResource.create expects timeout in seconds.
                 timeout=timeout_s,
             )
+        except asyncio.CancelledError as exc:
+            raise classify_sdk_exception(exc, secrets=secrets_with_payload) from None
         except Exception as exc:  # noqa: BLE001 - boundary wraps all SDK/HTTP errors safely
             raise classify_sdk_exception(exc, secrets=secrets_with_payload) from None
 
@@ -379,7 +398,14 @@ class LiveGeminiVisionClient:
                 retryable=True,
             )
 
-        if status in ("failed", "cancelled"):
+        if status == "cancelled":
+            raise ModelOperationalError(
+                f"Gemini interaction cancelled: {error_summary}",
+                kind="cancelled",
+                retryable=False,
+            )
+
+        if status == "failed":
             kind = _classify_text_to_kind(error_summary)
             raise ModelOperationalError(
                 f"Gemini interaction {status}: {error_summary}",

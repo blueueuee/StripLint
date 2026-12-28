@@ -4,7 +4,13 @@ import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
-from backend.engine.containment import _is_covered, _poly_to_shapely, build_retained_polygon
+from backend.engine.containment import (
+    PhysicalUnit,
+    _is_covered,
+    _poly_to_shapely,
+    build_retained_polygon,
+    scale_polygon_to_geometry_units,
+)
 from backend.engine.topology import SeparationEventSpec, enumerate_connected_events
 from shared.schemas import (
     AnchorSite,
@@ -127,16 +133,28 @@ def compute_singleton_copy_bound(
 def compute_bipartite_singleton_bound(
     geometry: StripGeometry,
     anchors: Sequence[AnchorSite],
+    *,
+    profile_unit: PhysicalUnit | None = None,
 ) -> BipartiteSingletonBound:
     """Maximum matching from singleton cells to eligible anchors (detects blocked sites, Report p. 18)."""
     cell_ids = [c.cell_id for c in geometry.cells]
-    cell_polys = {c.cell_id: build_retained_polygon(geometry, [c.cell_id], ()) for c in geometry.cells}
+    cell_polys = {
+        c.cell_id: build_retained_polygon(geometry, [c.cell_id], ()) for c in geometry.cells
+    }
 
     adj: list[list[int]] = [[] for _ in range(len(cell_ids))]
     for a_idx, anc in enumerate(anchors):
-        anc_poly = _poly_to_shapely(anc.polygon)
+        anc_poly = (
+            scale_polygon_to_geometry_units(
+                anc.polygon, profile_unit, geometry.unit, field_name="anchor.polygon"
+            )
+            if profile_unit is not None
+            else _poly_to_shapely(anc.polygon)
+        )
         for c_idx, cid in enumerate(cell_ids):
-            if anc.cell_id == cid or _is_covered(cell_polys[cid], anc_poly, geometry_unit=geometry.unit):
+            if anc.cell_id == cid or _is_covered(
+                cell_polys[cid], anc_poly, geometry_unit=geometry.unit
+            ):
                 adj[c_idx].append(a_idx)
 
     match_right: dict[int, int] = {}

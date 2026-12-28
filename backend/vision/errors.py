@@ -7,6 +7,7 @@ from typing import Literal
 OperationalErrorKind = Literal[
     "missing_credentials",
     "timeout",
+    "cancelled",
     "rate_limit",
     "quota_exhausted",
     "permission_denied",
@@ -101,6 +102,7 @@ class ModelOperationalError(VisionError):
             "quota_exhausted": 429,
             "rate_limit": 429,
             "timeout": 504,
+            "cancelled": 499,
             "unsupported_model": 502,
             "network_error": 503,
             "refusal": 422,

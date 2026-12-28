@@ -122,7 +122,11 @@ def build_cell_graph(geometry: StripGeometry, eps: float | None = None) -> CellG
                 line = inter
             else:
                 merged = linemerge(inter)
-                line = merged if isinstance(merged, LineString) else LineString(list(merged.geoms[0].coords))
+                line = (
+                    merged
+                    if isinstance(merged, LineString)
+                    else LineString(list(merged.geoms[0].coords))
+                )
             pair_shared_lines[key] = line
 
     adj_indices = tuple(tuple(sorted(s)) for s in adj_sets)
@@ -137,7 +141,9 @@ def build_cell_graph(geometry: StripGeometry, eps: float | None = None) -> CellG
     )
 
 
-def _connected_components_indices(adj: tuple[tuple[int, ...], ...], subset: set[int]) -> list[tuple[int, ...]]:
+def _connected_components_indices(
+    adj: tuple[tuple[int, ...], ...], subset: set[int]
+) -> list[tuple[int, ...]]:
     remaining = set(subset)
     comps: list[tuple[int, ...]] = []
     while remaining:
@@ -205,7 +211,11 @@ def _validate_and_build_event(
 
     out_ids = tuple(graph.cell_ids[i] for i in sorted(selected_indices))
     stock_ids = tuple(tuple(graph.cell_ids[i] for i in comp) for comp in stock_idx_comps)
-    event_id = "evt-" + "_".join(out_ids) if max(len(c) for c in out_ids) > 1 else "evt-" + "".join(out_ids)
+    event_id = (
+        "evt-" + "_".join(out_ids)
+        if max(len(c) for c in out_ids) > 1
+        else "evt-" + "".join(out_ids)
+    )
 
     return (
         SeparationEventSpec(
@@ -358,7 +368,9 @@ def enumerate_connected_events_bitmask(
     for mask in range(1, nonempty_masks):  # excludes 0 and full mask (1<<n)-1
         indices = tuple(i for i in range(n) if (mask >> i) & 1)
         out_ids = tuple(graph.cell_ids[i] for i in indices)
-        ev, reason = _validate_and_build_event(graph, indices, is_rectangular=(out_ids in rect_sets))
+        ev, reason = _validate_and_build_event(
+            graph, indices, is_rectangular=(out_ids in rect_sets)
+        )
         if reason is None and ev is not None:
             accepted.append(ev)
 
@@ -416,7 +428,9 @@ def sample_events_stratified(
 
     for ev in events:
         if ev.event_id in protected:
-            sampled.append(SampledEvent(event=ev, weight=1.0, inclusion_probability=1.0, certainty=True))
+            sampled.append(
+                SampledEvent(event=ev, weight=1.0, inclusion_probability=1.0, certainty=True)
+            )
         else:
             key = (len(ev.outgoing_cells), len(ev.stock_components))
             strata[key].append(ev)

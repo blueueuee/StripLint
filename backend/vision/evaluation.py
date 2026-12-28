@@ -8,7 +8,10 @@ separate mocked offline smoke checks from live Gemini API runs.
 from __future__ import annotations
 
 import argparse
+import difflib
 import json
+import re
+import unicodedata
 from collections import defaultdict
 from collections.abc import Sequence
 from pathlib import Path
@@ -19,6 +22,8 @@ from backend.vision.types import (
     AggregateEvalReport,
     DualLocalizationReport,
     MatchedDetection,
+    RealPhotoEvalReport,
+    RealPhotoRefOccurrence,
     RouterOutcome,
     SampleEvalMetrics,
     SyntheticOccurrenceGT,
@@ -717,6 +722,329 @@ def aggregate_eval_report(
         stressed_f1=stressed_f1,
         samples=sample_list,
         notes=list(notes or []),
+    )
+
+
+_INVISIBLE_JOINERS_RE = re.compile(r"[\u200c\u200d\ufeff]")
+_TRADEMARK_MARKS_RE = re.compile(r"[®™℠]")
+_UNICODE_DASH_RE = re.compile(r"[\u2010-\u2015\u2212]")
+_PRE_NFKC_SCRIPT_MAP = str.maketrans(
+    {
+        "⁰": "^0",
+        "¹": "^1",
+        "²": "^2",
+        "³": "^3",
+        "⁴": "^4",
+        "⁵": "^5",
+        "⁶": "^6",
+        "⁷": "^7",
+        "⁸": "^8",
+        "⁹": "^9",
+        "₀": "_0",
+        "₁": "_1",
+        "₂": "_2",
+        "₃": "_3",
+        "₄": "_4",
+        "₅": "_5",
+        "₆": "_6",
+        "₇": "_7",
+        "₈": "_8",
+        "₉": "_9",
+        "½": " 1/2",
+        "¼": " 1/4",
+        "¾": " 3/4",
+        "⅓": " 1/3",
+        "⅔": " 2/3",
+        "⅛": " 1/8",
+        "⅜": " 3/8",
+        "⅝": " 5/8",
+        "⅞": " 7/8",
+    }
+)
+
+
+def _normalize_unicode_for_eval(text: str) -> str:
+    """Comparison-only Unicode normalizer preserving all digits, units, and hyphens."""
+    # Strip trademark marks and expand scripts/fractions BEFORE NFKC so '™' never becomes
+    # 'TM', '10³' never collapses to '103', and '5½' never concatenates to '51/2'.
+    out = _TRADEMARK_MARKS_RE.sub("", text).translate(_PRE_NFKC_SCRIPT_MAP)
+    out = unicodedata.normalize("NFKC", out)
+    out = _INVISIBLE_JOINERS_RE.sub("", out)
+    out = _UNICODE_DASH_RE.sub("-", out)
+    out = " ".join(out.strip().split())
+    out = out.rstrip(".").strip()
+    return out.casefold()
+
+
+def _strict_text_matches_nullable(pred_raw: str | None, expected_raw: str | None) -> bool:
+    if pred_raw is None or expected_raw is None:
+        return False
+    return pred_raw.strip() == expected_raw.strip()
+
+
+def _is_ref_unreadable_or_partial(ref: RealPhotoRefOccurrence) -> bool:
+    return ref.expected_raw is None or ref.visibility in ("partial", "unreadable", "absent")
+
+
+def evaluate_real_photo_predictions(
+    sample_id: str,
+    references: Sequence[RealPhotoRefOccurrence],
+    predictions: Sequence[Instance],
+    *,
+    manual_review_required: bool = True,
+    iou_threshold: float = 0.5,
+) -> RealPhotoEvalReport:
+    """Evaluate real-photo predictions honestly against nullable/unconfirmed references.
+
+    Guarantees:
+    - Formal metrics (``precision``, ``recall``, ``f1``, ``strict_exact_accuracy``,
+      ``unicode_normalized_accuracy``, ``mean_iou``) remain ``None`` whenever
+      ``reference_status != "human_verified"`` so AI-generated reference candidates
+      are never misrepresented as confirmed human ground truth.
+    - Uses exact polygon IoU matching only when ALL required reference occurrences
+      provide non-approximate polygons (``polygon_px is not None and not approximate_only``).
+      Otherwise sets ``localization_status="unavailable_approximate_only"``,
+      ``mean_iou=None``, and matches one-to-one per ``FieldType`` via normalized
+      text similarity (never fabricating IoU from approximate regions).
+    - Separates ``strict_exact_accuracy`` (exact trimmed verbatim match preserving
+      case, Unicode joiners, trademarks, and trailing periods) from
+      ``unicode_normalized_accuracy`` (NFKC + joiner/trademark/dash/trailing-period/casefold
+      normalization preserving all digits, units, and formulation words).
+    - Supports nullable ``expected_raw`` and ``partial``/``unreadable``/``absent``
+      GT without penalizing honest abstentions as invented wrong text.
+    - ``incorrect_accepted_count`` counts matched non-abstained (``VISIBLE``) predictions
+      whose raw text fails strict verbatim match against a readable GT occurrence.
+    """
+    if not (0.0 < iou_threshold <= 1.0):
+        raise ValueError(f"iou_threshold must be in (0, 1], got {iou_threshold!r}")
+
+    req_refs = [r for r in references if r.is_required]
+    statuses = {r.status for r in req_refs}
+    reference_status: Literal["human_verified", "ai_candidate_unconfirmed", "mixed"]
+    if not req_refs:
+        reference_status = "ai_candidate_unconfirmed"
+    elif statuses == {"human_verified"}:
+        reference_status = "human_verified"
+    elif statuses == {"ai_candidate_unconfirmed"}:
+        reference_status = "ai_candidate_unconfirmed"
+    else:
+        reference_status = "mixed"
+
+    formal_metrics_allowed = bool(req_refs) and statuses == {"human_verified"}
+    has_exact_polygons = bool(req_refs) and all(
+        r.polygon_px is not None and not r.approximate_only for r in req_refs
+    )
+    localization_status = "polygon_iou" if has_exact_polygons else "unavailable_approximate_only"
+
+    refs_by_type: dict[str, list[int]] = defaultdict(list)
+    preds_by_type: dict[str, list[int]] = defaultdict(list)
+    for r_idx, ref in enumerate(req_refs):
+        refs_by_type[ref.field_type.strip().upper()].append(r_idx)
+    for p_idx, pred in enumerate(predictions):
+        preds_by_type[pred.type.value.upper()].append(p_idx)
+
+    matched_ref_indices: set[int] = set()
+    matched_pred_indices: set[int] = set()
+    matched_pairs: list[tuple[int, int, float | None]] = []
+
+    for ftype in sorted(set(refs_by_type.keys()) & set(preds_by_type.keys())):
+        r_indices = refs_by_type[ftype]
+        p_indices = preds_by_type[ftype]
+        max_possible = min(len(r_indices), len(p_indices))
+        base_weight = (max_possible + 2) * _IOU_SCALE
+
+        iou_matrix: list[list[float | None]] = []
+        weight_matrix: list[list[int]] = []
+        for r_idx in r_indices:
+            ref = req_refs[r_idx]
+            ref_unreadable = _is_ref_unreadable_or_partial(ref)
+            iou_row: list[float | None] = []
+            w_row: list[int] = []
+            for p_idx in p_indices:
+                pred = predictions[p_idx]
+                pred_abstained = _is_pred_abstained(pred)
+                if has_exact_polygons and ref.polygon_px is not None:
+                    iou = polygon_iou(ref.polygon_px, pred.polygon)
+                    iou_row.append(iou)
+                    if iou >= iou_threshold:
+                        w_row.append(base_weight + round(iou * _IOU_SCALE))
+                    else:
+                        w_row.append(0)
+                else:
+                    iou_row.append(None)
+                    if ref_unreadable and pred_abstained:
+                        w_row.append(base_weight + 950_000)
+                    elif (
+                        not ref_unreadable
+                        and not pred_abstained
+                        and ref.expected_raw is not None
+                        and pred.raw is not None
+                    ):
+                        rn = _normalize_unicode_for_eval(ref.expected_raw)
+                        pn = _normalize_unicode_for_eval(pred.raw)
+                        if rn == pn:
+                            w_row.append(base_weight + _IOU_SCALE)
+                        else:
+                            sim = difflib.SequenceMatcher(None, rn, pn).ratio()
+                            if sim >= 0.5:
+                                w_row.append(base_weight + round(sim * 900_000))
+                            else:
+                                w_row.append(0)
+                    else:
+                        w_row.append(0)
+            iou_matrix.append(iou_row)
+            weight_matrix.append(w_row)
+
+        for local_r, local_p in _hungarian_max_weight(weight_matrix):
+            if weight_matrix[local_r][local_p] == 0:
+                continue
+            r_idx = r_indices[local_r]
+            p_idx = p_indices[local_p]
+            matched_ref_indices.add(r_idx)
+            matched_pred_indices.add(p_idx)
+            matched_pairs.append((r_idx, p_idx, iou_matrix[local_r][local_p]))
+
+    required_gt_count = len(req_refs)
+    readable_gt_count = sum(1 for r in req_refs if not _is_ref_unreadable_or_partial(r))
+    unreadable_or_partial_gt_count = required_gt_count - readable_gt_count
+    pred_count = len(predictions)
+    matched_count = len(matched_pairs)
+    missed_gt_count = required_gt_count - matched_count
+    false_positive_count = pred_count - matched_count
+    abstained_pred_count = sum(1 for p in predictions if _is_pred_abstained(p))
+
+    strict_hits_readable = 0
+    norm_hits_readable = 0
+    incorrect_accepted_count = 0
+    honest_abstentions_on_unreadable = 0
+    unsupported_on_unreadable = 0
+    ious: list[float] = []
+
+    for r_idx, p_idx, iou in matched_pairs:
+        ref = req_refs[r_idx]
+        pred = predictions[p_idx]
+        if iou is not None:
+            ious.append(iou)
+        ref_unreadable = _is_ref_unreadable_or_partial(ref)
+        pred_abstained = _is_pred_abstained(pred)
+
+        if ref_unreadable:
+            if pred_abstained:
+                honest_abstentions_on_unreadable += 1
+            else:
+                unsupported_on_unreadable += 1
+            continue
+
+        if pred_abstained:
+            continue
+
+        strict_ok = _strict_text_matches_nullable(pred.raw, ref.expected_raw)
+        norm_ok = (
+            pred.raw is not None
+            and ref.expected_raw is not None
+            and _normalize_unicode_for_eval(pred.raw)
+            == _normalize_unicode_for_eval(ref.expected_raw)
+        )
+        if strict_ok:
+            strict_hits_readable += 1
+        else:
+            incorrect_accepted_count += 1
+        if norm_ok:
+            norm_hits_readable += 1
+
+    notes: list[str] = []
+    if not req_refs:
+        notes.append("no_required_references_supplied: formal metrics suppressed.")
+    elif not formal_metrics_allowed:
+        notes.append(
+            f"Formal metrics suppressed because reference_status={reference_status!r} "
+            "(human verification required before reporting formal accuracy/F1)."
+        )
+    if localization_status == "unavailable_approximate_only":
+        notes.append(
+            "Exact pixel-level polygons unavailable or approximate_only=True; "
+            "mean_iou is None and matching fell back to normalized text similarity."
+        )
+    if honest_abstentions_on_unreadable > 0:
+        notes.append(
+            f"{honest_abstentions_on_unreadable} honest abstention(s) on unreadable/partial "
+            "reference occurrences (not penalized as invented wrong text)."
+        )
+    if unsupported_on_unreadable > 0:
+        notes.append(
+            f"{unsupported_on_unreadable} non-abstained prediction(s) matched unreadable/partial "
+            "reference occurrences (unsupported assertion risk)."
+        )
+
+    precision: float | None
+    recall: float | None
+    f1: float | None
+    strict_exact_accuracy: float | None
+    unicode_normalized_accuracy: float | None
+    mean_iou: float | None
+
+    if formal_metrics_allowed:
+        precision = (
+            (matched_count / pred_count)
+            if pred_count > 0
+            else (1.0 if required_gt_count == 0 else 0.0)
+        )
+        recall = (matched_count / required_gt_count) if required_gt_count > 0 else 1.0
+        f1 = _safe_f1(precision, recall)
+        strict_exact_accuracy = (
+            strict_hits_readable / readable_gt_count if readable_gt_count > 0 else None
+        )
+        unicode_normalized_accuracy = (
+            norm_hits_readable / readable_gt_count if readable_gt_count > 0 else None
+        )
+        mean_iou = (sum(ious) / len(ious)) if (has_exact_polygons and ious) else None
+    else:
+        precision = None
+        recall = None
+        f1 = None
+        strict_exact_accuracy = None
+        unicode_normalized_accuracy = None
+        mean_iou = None
+
+    human_review_checklist: list[str] = []
+    for ref in references:
+        reasons: list[str] = []
+        if ref.status != "human_verified" or ref.human_confirmation_needed:
+            reasons.append("unconfirmed")
+        if ref.expected_raw is None:
+            reasons.append("null_expected_raw")
+        if ref.visibility in ("partial", "degraded", "unreadable"):
+            reasons.append(f"visibility={ref.visibility}")
+        if ref.interference not in (None, "", "none"):
+            reasons.append(f"interference={ref.interference}")
+        if reasons:
+            human_review_checklist.append(
+                f"{ref.occurrence_id} ({ref.field_type}): {', '.join(reasons)}"
+            )
+
+    return RealPhotoEvalReport(
+        sample_id=sample_id,
+        reference_status=reference_status,
+        formal_metrics_allowed=formal_metrics_allowed,
+        required_gt_count=required_gt_count,
+        readable_gt_count=readable_gt_count,
+        unreadable_or_partial_gt_count=unreadable_or_partial_gt_count,
+        pred_count=pred_count,
+        matched_count=matched_count,
+        missed_gt_count=missed_gt_count,
+        false_positive_count=false_positive_count,
+        abstained_pred_count=abstained_pred_count,
+        incorrect_accepted_count=incorrect_accepted_count,
+        manual_review_required=manual_review_required,
+        precision=precision,
+        recall=recall,
+        f1=f1,
+        strict_exact_accuracy=strict_exact_accuracy,
+        unicode_normalized_accuracy=unicode_normalized_accuracy,
+        mean_iou=mean_iou,
+        localization_status=localization_status,
+        human_review_checklist=human_review_checklist,
+        notes=notes,
     )
 
 

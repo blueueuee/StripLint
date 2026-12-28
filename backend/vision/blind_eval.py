@@ -492,7 +492,12 @@ def score_blind_trial(
         if inst.review_state == ReviewState.REJECTED:
             continue
         approved_val = inst.approved_value_ref or (
-            inst.raw if inst.review_state in (ReviewState.CONFIRMED, ReviewState.EDITED) else None
+            inst.raw
+            if (
+                inst.review_state in (ReviewState.CONFIRMED, ReviewState.EDITED)
+                and inst.observation_state == ObservationState.VISIBLE
+            )
+            else None
         )
         if approved_val is not None:
             stripped = approved_val.strip()

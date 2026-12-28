@@ -69,7 +69,9 @@ def _connected_subcomponents(graph: CellGraph, subset_ids: set[str]) -> list[tup
 
 
 def _build_seam_cell_map(geometry: StripGeometry, graph: CellGraph) -> dict[str, tuple[str, str]]:
-    smap: dict[str, tuple[str, str]] = {s.seam_id: (s.cell_a, s.cell_b) for s in geometry.seam_polylines}
+    smap: dict[str, tuple[str, str]] = {
+        s.seam_id: (s.cell_a, s.cell_b) for s in geometry.seam_polylines
+    }
     for (ia, ib), seam in graph.seams_by_pair.items():
         if seam is not None:
             smap[seam.seam_id] = (seam.cell_a, seam.cell_b)
@@ -140,7 +142,9 @@ def _split_piece(
         return frozenset(kept)
 
     out_piece = _PieceState(cells=out_tuple, exposed_seams=_filter_seams_for(out_tuple))
-    stock_pieces = [_PieceState(cells=st, exposed_seams=_filter_seams_for(st)) for st in stock_tuples]
+    stock_pieces = [
+        _PieceState(cells=st, exposed_seams=_filter_seams_for(st)) for st in stock_tuples
+    ]
     return out_piece, stock_pieces, True
 
 
@@ -195,7 +199,9 @@ def replay_single_trace(
     graph = build_cell_graph(geometry)
     seam_cell_map = _build_seam_cell_map(geometry, graph)
     repeat_pitch = process_profile.repeat_pitch_mm if process_profile is not None else None
-    realized = realize_instances_for_scenario(instances, geometry, scenario, repeat_pitch_mm=repeat_pitch)
+    realized = realize_instances_for_scenario(
+        instances, geometry, scenario, repeat_pitch_mm=repeat_pitch
+    )
 
     initial_comps = _connected_subcomponents(graph, {c.cell_id for c in geometry.cells})
     remaining: list[_PieceState] = [
@@ -215,7 +221,9 @@ def replay_single_trace(
         target_set = set(step_spec.parent_component_cells)
         match_pos = next((i for i, p in enumerate(remaining) if set(p.cells) == target_set), None)
         split_res = (
-            _split_piece(geometry, graph, seam_cell_map, remaining[match_pos], step_spec.outgoing_cells)
+            _split_piece(
+                geometry, graph, seam_cell_map, remaining[match_pos], step_spec.outgoing_cells
+            )
             if match_pos is not None
             else None
         )
@@ -256,7 +264,12 @@ def replay_single_trace(
         else:
             piece_statuses = [
                 _eval_piece_complete(
-                    geometry, sp, realized, required_fields, scenario.seam_loss_band, process_profile
+                    geometry,
+                    sp,
+                    realized,
+                    required_fields,
+                    scenario.seam_loss_band,
+                    process_profile,
                 )
                 for sp in remaining
             ]
@@ -437,7 +450,10 @@ def evaluate_quantity_sequence(
                     continue
                 out_piece, new_stocks, _ = sp
                 next_state = tuple(
-                    sorted(list(state[:pos]) + new_stocks + list(state[pos + 1 :]), key=lambda p: p.cells)
+                    sorted(
+                        list(state[:pos]) + new_stocks + list(state[pos + 1 :]),
+                        key=lambda p: p.cells,
+                    )
                 )
                 sub_reach, sub_best, sub_worst, sub_block = _search(step_idx + 1, next_state)
                 reward = 1 if _piece_ok(out_piece) else 0

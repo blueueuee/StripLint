@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import math
 import os
 from pathlib import Path
-from typing import Literal
+from typing import Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
 
@@ -13,6 +14,7 @@ ThinkingLevel = Literal["minimal", "low", "medium", "high", "xhigh"]
 
 DEFAULT_FIRST_PASS_MODEL = "gemini-helium"
 DEFAULT_FALLBACK_MODEL = "gemini-4-neon"
+_VALID_THINKING_LEVELS: frozenset[str] = frozenset({"minimal", "low", "medium", "high", "xhigh"})
 
 
 def load_local_env(*, dotenv_path: Path | None = None) -> bool:
@@ -45,6 +47,29 @@ def _parse_bool_env(raw: str | None, default: bool) -> bool:
     return False
 
 
+def _parse_optional_float_env(raw: str | None, env_name: str) -> float | None:
+    if raw is None or not raw.strip():
+        return None
+    try:
+        parsed = float(raw.strip())
+    except ValueError as exc:
+        raise ValueError(f"Environment variable {env_name} must be a valid number") from exc
+    if not math.isfinite(parsed):
+        raise ValueError(f"Environment variable {env_name} must be finite")
+    return parsed
+
+
+def _parse_thinking_level_env(raw: str | None, default: ThinkingLevel) -> ThinkingLevel:
+    if raw is None or not raw.strip():
+        return default
+    cleaned = raw.strip().lower()
+    if cleaned not in _VALID_THINKING_LEVELS:
+        raise ValueError(
+            f"Unsupported thinking level {raw!r}; expected one of {sorted(_VALID_THINKING_LEVELS)}"
+        )
+    return cast(ThinkingLevel, cleaned)
+
+
 class VisionConfig(BaseModel):
     """Immutable configuration controlling upload caps, model IDs, and request budgets.
 
@@ -66,8 +91,12 @@ class VisionConfig(BaseModel):
     max_pixels: int = Field(default=24_000_000, ge=4096)
     max_base64_chars: int = Field(default=16 * 1024 * 1024, ge=1024)
 
-    # Inference budgets & safety caps (Technical Report pp. 6, 24)
+    # Inference budgets, timeouts (seconds), & safety caps (Technical Report pp. 6, 24)
     request_timeout_s: float = Field(default=45.0, gt=0.0, le=300.0)
+    first_pass_timeout_s: float | None = Field(default=None, gt=0.0, le=300.0)
+    fallback_timeout_s: float | None = Field(default=None, gt=0.0, le=300.0)
+    targeted_crop_timeout_s: float | None = Field(default=None, gt=0.0, le=300.0)
+    total_extract_deadline_s: float = Field(default=150.0, gt=0.0, le=600.0)
     max_calls_per_view: int = Field(default=1, ge=1, le=1)
     max_corrective_retries: int = Field(default=1, ge=0, le=1)
     max_targeted_crop_passes: int = Field(default=1, ge=0, le=1)
@@ -77,7 +106,7 @@ class VisionConfig(BaseModel):
     max_issue_chars: int = Field(default=512, ge=32, le=2048)
     media_resolution: MediaResolution = "high"
     first_pass_thinking_level: ThinkingLevel = "medium"
-    fallback_thinking_level: ThinkingLevel = "high"
+    fallback_thinking_level: ThinkingLevel = "medium"
     duplicate_iou_threshold: float = Field(default=0.85, gt=0.0, le=1.0)
     landmark_max_residual_px: float = Field(default=5.0, gt=0.0)
 
@@ -88,6 +117,29 @@ class VisionConfig(BaseModel):
         if not cleaned:
             raise ValueError("Model ID must not be empty")
         return cleaned
+
+    def effective_timeout_for_pass(self, pass_kind: str) -> float:
+        """Return effective timeout in seconds for a specific router pass.
+
+        Preserves backward compatibility with explicit ``request_timeout_s`` while
+        giving default ``neon_retry`` calls a 90s budget and capping ``targeted_crop``
+        to at most 35s by default.
+        """
+        if pass_kind == "first_pass":
+            return (
+                self.first_pass_timeout_s
+                if self.first_pass_timeout_s is not None
+                else self.request_timeout_s
+            )
+        if pass_kind == "neon_retry":
+            if self.fallback_timeout_s is not None:
+                return self.fallback_timeout_s
+            return 90.0 if self.request_timeout_s == 45.0 else self.request_timeout_s
+        if pass_kind == "targeted_crop":
+            if self.targeted_crop_timeout_s is not None:
+                return self.targeted_crop_timeout_s
+            return min(self.request_timeout_s, 35.0)
+        return self.request_timeout_s
 
     def has_api_key(self) -> bool:
         """Return True if a non-empty API key is configured, without revealing it."""
@@ -118,6 +170,22 @@ class VisionConfig(BaseModel):
         first_pass = (os.getenv("STRIPLINT_FIRST_PASS_MODEL") or "").strip()
         fallback = (os.getenv("STRIPLINT_FALLBACK_MODEL") or "").strip()
 
+        first_pass_timeout = _parse_optional_float_env(
+            os.getenv("STRIPLINT_FIRST_PASS_TIMEOUT_S"), "STRIPLINT_FIRST_PASS_TIMEOUT_S"
+        )
+        fallback_timeout = _parse_optional_float_env(
+            os.getenv("STRIPLINT_FALLBACK_TIMEOUT_S"), "STRIPLINT_FALLBACK_TIMEOUT_S"
+        )
+        crop_timeout = _parse_optional_float_env(
+            os.getenv("STRIPLINT_CROP_TIMEOUT_S"), "STRIPLINT_CROP_TIMEOUT_S"
+        )
+        total_deadline = _parse_optional_float_env(
+            os.getenv("STRIPLINT_TOTAL_DEADLINE_S"), "STRIPLINT_TOTAL_DEADLINE_S"
+        )
+        fallback_thinking = _parse_thinking_level_env(
+            os.getenv("STRIPLINT_FALLBACK_THINKING_LEVEL"), "medium"
+        )
+
         return cls(
             gemini_api_key=secret_key,
             first_pass_model=first_pass or DEFAULT_FIRST_PASS_MODEL,
@@ -125,4 +193,9 @@ class VisionConfig(BaseModel):
             allow_cloud_extraction=_parse_bool_env(
                 os.getenv("STRIPLINT_ALLOW_CLOUD_EXTRACTION"), default=True
             ),
+            first_pass_timeout_s=first_pass_timeout,
+            fallback_timeout_s=fallback_timeout,
+            targeted_crop_timeout_s=crop_timeout,
+            total_extract_deadline_s=total_deadline if total_deadline is not None else 150.0,
+            fallback_thinking_level=fallback_thinking,
         )

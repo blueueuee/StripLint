@@ -921,3 +921,76 @@ class TestPairedVisualTest:
         # Never coerced into definite complete or incomplete buckets
         unknown_details = [d for d in details if d.geometry_complete is None]
         assert all(d.matrix_bucket == "geometry_unknown_excluded" for d in unknown_details)
+
+    def test_stage3c_7a_partial_confirmed_raw_never_becomes_expected_master(self) -> None:
+        snap = build_canonical_2x5_design("CG")
+        modified_instances: list[Instance] = []
+        for inst in snap.instances:
+            if inst.type == FieldType.NAME and inst.cell_hint == "C":
+                modified_instances.append(
+                    inst.model_copy(
+                        update={
+                            "raw": "SYNTH",
+                            "approved_value_ref": None,
+                            "observation_state": ObservationState.PARTIAL,
+                            "review_state": ReviewState.CONFIRMED,
+                        }
+                    )
+                )
+            elif inst.type == FieldType.NAME:
+                # Exclude other cells so NAME on outgoing C has ONLY the partial CONFIRMED raw
+                modified_instances.append(
+                    inst.model_copy(update={"review_state": ReviewState.REJECTED})
+                )
+            else:
+                modified_instances.append(inst)
+
+        rev = snap.revision.model_copy(update={"evidence_level": EvidenceLevel.DESIGN_SIMULATION})
+        req = VisualTestRequest(
+            revision=rev,
+            geometry=snap.geometry,
+            instances=modified_instances,
+            event_ids=["evt-CH"],
+            conditions=["clean"],
+            render_dpi=150,
+            seed=42,
+            model_id="gemini-helium",
+        )
+        # Blind model asserts all 4 fields as VISIBLE (with NAME="SYNTH" matching only PARTIAL raw)
+        # Strip 2x5 is 100x40 mm -> cell C is x in [40, 60] mm (x0=400, x1=600), y in [0, 20] mm (y0=0, y1=500)
+        name_guess = RawBlindRecognitionPayload(
+            observations=[
+                {
+                    "type": "NAME",
+                    "raw": "SYNTH",
+                    "observation_state": "visible",
+                    "box_2d": [50, 420, 125, 580],
+                },
+                {
+                    "type": "STRENGTH",
+                    "raw": "500 mg",
+                    "observation_state": "visible",
+                    "box_2d": [150, 420, 225, 580],
+                },
+                {
+                    "type": "BATCH",
+                    "raw": "LOT SL2601",
+                    "observation_state": "visible",
+                    "box_2d": [250, 420, 325, 580],
+                },
+                {
+                    "type": "EXPIRY",
+                    "raw": "EXP 12/2028",
+                    "observation_state": "visible",
+                    "box_2d": [350, 420, 425, 580],
+                },
+            ],
+            issues=[],
+        ).model_dump_json()
+        fake = FakeGeminiVisionClient([name_guess, name_guess, name_guess])
+        service = VisualTestService(config=VisionConfig(), client=fake)
+
+        _resp, details = service.run_detailed(req, source_authorized=True)
+        outgoing_detail = next(d for d in details if d.piece_role.value == "outgoing")
+        # PARTIAL CONFIRMED raw must NOT become expected master text for strict_verbatim_match!
+        assert outgoing_detail.strict_verbatim_match is False
