@@ -9,7 +9,7 @@ from shapely.geometry import LineString, Polygon
 from shapely.geometry.base import BaseGeometry
 from shapely.ops import unary_union
 
-from backend.engine.topology import SeparationEventSpec
+from backend.engine.topology import SeparationEventSpec, build_cell_graph
 from shared.schemas import (
     ComponentOutcome,
     ComponentRole,
@@ -86,6 +86,24 @@ def _poly_to_shapely(poly: Polygon2D) -> Polygon:
     return sp
 
 
+def scale_polygon_to_geometry_units(
+    poly: Polygon2D,
+    from_unit: PhysicalUnit,
+    geometry_unit: GeometryUnit,
+    *,
+    field_name: str = "polygon",
+) -> Polygon:
+    """Convert a physical polygon ('mm' or 'um') into geometry_unit without double conversion."""
+    factor = to_geometry_units(1.0, from_unit, geometry_unit, field_name=field_name)
+    sp = _poly_to_shapely(poly)
+    if factor == 1.0:
+        return sp
+    scaled = Polygon([(p.x * factor, p.y * factor) for p in poly.points])
+    if not scaled.is_valid or scaled.area <= 0.0:
+        raise ValueError("Invalid, degenerate, or self-intersecting polygon after unit scaling")
+    return scaled
+
+
 def _translate_poly2d(poly: Polygon2D, dx: float, dy: float) -> Polygon2D:
     if dx == 0.0 and dy == 0.0:
         return poly
@@ -125,7 +143,10 @@ def check_master_consistency(instances: Sequence[Instance]) -> None:
         if inst.review_state == ReviewState.REJECTED:
             continue
         val = inst.approved_value_ref or (
-            inst.raw if inst.review_state in (ReviewState.CONFIRMED, ReviewState.EDITED) else None
+            inst.raw
+            if inst.review_state in (ReviewState.CONFIRMED, ReviewState.EDITED)
+            and inst.observation_state == ObservationState.VISIBLE
+            else None
         )
         if val is not None:
             bucket = seen_by_field.setdefault(inst.type, set())
@@ -145,15 +166,28 @@ def build_retained_polygon(
     outer_trim_mm: float = 0.0,
 ) -> BaseGeometry:
     """Construct exact retained piece polygon = union(cells) - exposed seam loss bands (Report pp. 9, 11)."""
+    if not math.isfinite(outer_trim_mm) or outer_trim_mm < 0.0:
+        raise ValueError(f"outer_trim_mm must be finite and >= 0.0, got {outer_trim_mm!r}")
+    if not math.isfinite(extra_seam_loss_mm) or extra_seam_loss_mm < 0.0:
+        raise ValueError(
+            f"extra_seam_loss_mm must be finite and >= 0.0, got {extra_seam_loss_mm!r}"
+        )
+    outer_trim = to_geometry_units(outer_trim_mm, "mm", geometry.unit, field_name="outer_trim_mm")
+    extra_seam_loss = to_geometry_units(
+        extra_seam_loss_mm, "mm", geometry.unit, field_name="extra_seam_loss_mm"
+    )
+
     cell_set = set(cell_ids)
     cell_polys = [_poly_to_shapely(c.polygon) for c in geometry.cells if c.cell_id in cell_set]
     if not cell_polys:
         return Polygon()
 
     retained: BaseGeometry = unary_union(cell_polys)
-    if outer_trim_mm > 0.0:
+    if outer_trim > 0.0:
         strip_outline = _poly_to_shapely(geometry.oriented_outline)
-        trim_band = strip_outline.boundary.buffer(outer_trim_mm, cap_style="square", join_style="mitre")
+        trim_band = strip_outline.boundary.buffer(
+            outer_trim, cap_style="square", join_style="mitre"
+        )
         retained = retained.difference(trim_band)
 
     exposed_set = set(exposed_seam_ids) | set(geometry.pre_existing_edges)
@@ -161,20 +195,39 @@ def build_retained_polygon(
         return retained
 
     seam_map = {s.seam_id: s for s in geometry.seam_polylines}
+    synth_lines: dict[str, LineString] | None = None
     loss_geoms: list[BaseGeometry] = []
     for sid in exposed_set:
         seam = seam_map.get(sid)
-        if seam is None:
-            continue
-        half_loss = (
-            seam.kerf_width / 2.0
-            + seam.uncertainty_band
-            + geometry.default_loss_band
-            + extra_seam_loss_mm
-        )
-        if half_loss > 0.0:
-            line = LineString([(p.x, p.y) for p in seam.points])
-            loss_geoms.append(line.buffer(half_loss, cap_style="square", join_style="mitre", mitre_limit=10.0))
+        if seam is not None:
+            half_loss = (
+                seam.kerf_width / 2.0
+                + seam.uncertainty_band
+                + geometry.default_loss_band
+                + extra_seam_loss
+            )
+            if half_loss > 0.0:
+                line = LineString([(p.x, p.y) for p in seam.points])
+                loss_geoms.append(
+                    line.buffer(half_loss, cap_style="square", join_style="mitre", mitre_limit=10.0)
+                )
+        else:
+            half_loss = geometry.default_loss_band + extra_seam_loss
+            if half_loss > 0.0:
+                if synth_lines is None:
+                    graph = build_cell_graph(geometry)
+                    synth_lines = {}
+                    for (ia, ib), sline in graph.pair_shared_lines.items():
+                        ca, cb = graph.cell_ids[ia], graph.cell_ids[ib]
+                        synth_lines[f"seam-{ca}-{cb}"] = sline
+                        synth_lines[f"seam-{cb}-{ca}"] = sline
+                line = synth_lines.get(sid)
+                if line is not None:
+                    loss_geoms.append(
+                        line.buffer(
+                            half_loss, cap_style="square", join_style="mitre", mitre_limit=10.0
+                        )
+                    )
 
     if loss_geoms:
         retained = retained.difference(unary_union(loss_geoms))
@@ -189,11 +242,29 @@ def realize_instances_for_scenario(
     repeat_pitch_mm: float | None = None,
 ) -> list[Instance]:
     """Apply scenario layer displacements and repeating-foil tiling without clipping (Report pp. 8-9)."""
+    art_dx = to_geometry_units(
+        scenario.artwork_dx, "mm", geometry.unit, field_name="scenario.artwork_dx"
+    )
+    art_dy = to_geometry_units(
+        scenario.artwork_dy, "mm", geometry.unit, field_name="scenario.artwork_dy"
+    )
+    cod_dx = to_geometry_units(
+        scenario.coder_dx, "mm", geometry.unit, field_name="scenario.coder_dx"
+    )
+    cod_dy = to_geometry_units(
+        scenario.coder_dy, "mm", geometry.unit, field_name="scenario.coder_dy"
+    )
+    phase_geom = to_geometry_units(
+        scenario.phase_offset, "mm", geometry.unit, field_name="scenario.phase_offset"
+    )
+
     pitch: float | None = None
     if repeat_pitch_mm is not None:
         if not math.isfinite(repeat_pitch_mm) or repeat_pitch_mm <= 0.0:
             raise ValueError(f"repeat_pitch_mm must be finite and > 0, got {repeat_pitch_mm!r}")
-        pitch = to_geometry_units(repeat_pitch_mm, "mm", geometry.unit, field_name="repeat_pitch_mm")
+        pitch = to_geometry_units(
+            repeat_pitch_mm, "mm", geometry.unit, field_name="repeat_pitch_mm"
+        )
 
     strip_poly = _poly_to_shapely(geometry.oriented_outline)
     min_x, _, max_x, _ = strip_poly.bounds
@@ -204,29 +275,33 @@ def realize_instances_for_scenario(
             continue
 
         if inst.layer == LayerType.REGISTERED_ARTWORK:
-            dx, dy = scenario.artwork_dx, scenario.artwork_dy
-            realized.append(inst.model_copy(update={"polygon": _translate_poly2d(inst.polygon, dx, dy)}))
+            dx, dy = art_dx, art_dy
+            realized.append(
+                inst.model_copy(update={"polygon": _translate_poly2d(inst.polygon, dx, dy)})
+            )
         elif inst.layer == LayerType.VARIABLE_CODER:
             if scenario.coder_relative_to_foil:
-                dx = scenario.artwork_dx + scenario.coder_dx
-                dy = scenario.artwork_dy + scenario.coder_dy
+                dx = art_dx + cod_dx
+                dy = art_dy + cod_dy
             else:
-                dx, dy = scenario.coder_dx, scenario.coder_dy
-            realized.append(inst.model_copy(update={"polygon": _translate_poly2d(inst.polygon, dx, dy)}))
+                dx, dy = cod_dx, cod_dy
+            realized.append(
+                inst.model_copy(update={"polygon": _translate_poly2d(inst.polygon, dx, dy)})
+            )
         elif inst.layer == LayerType.REPEATING_FOIL and pitch is not None:
             base_poly = _poly_to_shapely(inst.polygon)
             bx0, _, bx1, _ = base_poly.bounds
-            phi = scenario.phase_offset % pitch
-            j_min = math.floor((min_x - bx1 - phi) / pitch) - 1
-            j_max = math.ceil((max_x - bx0 - phi) / pitch) + 1
+            phi = phase_geom % pitch
+            j_min = math.floor((min_x - bx1 - phi - art_dx) / pitch) - 1
+            j_max = math.ceil((max_x - bx0 - phi - art_dx) / pitch) + 1
             if (j_max - j_min + 1) > MAX_REPEAT_TILES:
                 raise ValueError(
                     f"repeat_pitch_mm={repeat_pitch_mm} produces {j_max - j_min + 1} tiles across strip outline "
                     f"(exceeds safety cap {MAX_REPEAT_TILES})"
                 )
             for j in range(j_min, j_max + 1):
-                shift_x = phi + j * pitch + scenario.artwork_dx
-                shift_y = scenario.artwork_dy
+                shift_x = phi + j * pitch + art_dx
+                shift_y = art_dy
                 shifted_shapely = affinity.translate(base_poly, xoff=shift_x, yoff=shift_y)
                 if shifted_shapely.intersects(strip_poly):
                     # Keep FULL unclipped extent so any mark cropped at strip outer edge fails containment!
@@ -269,7 +344,9 @@ def evaluate_component(
     if clearance_um < 0:
         raise ValueError(f"clearance_um must be >= 0, got {clearance_um!r}")
     if not math.isfinite(position_uncertainty_mm) or position_uncertainty_mm < 0.0:
-        raise ValueError(f"position_uncertainty_mm must be finite and >= 0, got {position_uncertainty_mm!r}")
+        raise ValueError(
+            f"position_uncertainty_mm must be finite and >= 0, got {position_uncertainty_mm!r}"
+        )
     clearance = to_geometry_units(clearance_um, "um", geometry_unit, field_name="clearance_um")
     uncertainty = to_geometry_units(
         position_uncertainty_mm, "mm", geometry_unit, field_name="position_uncertainty_mm"
@@ -328,8 +405,14 @@ def evaluate_component(
         and FieldType.NAME in verified_hits
         and FieldType.STRENGTH in verified_hits
     ):
-        name_groups = {i.semantic_group for i in verified_hits[FieldType.NAME] if i.semantic_group is not None}
-        str_groups = {i.semantic_group for i in verified_hits[FieldType.STRENGTH] if i.semantic_group is not None}
+        name_groups = {
+            i.semantic_group for i in verified_hits[FieldType.NAME] if i.semantic_group is not None
+        }
+        str_groups = {
+            i.semantic_group
+            for i in verified_hits[FieldType.STRENGTH]
+            if i.semantic_group is not None
+        }
         valid_groups = name_groups & str_groups
         verified_hits[FieldType.NAME] = [
             i for i in verified_hits[FieldType.NAME] if i.semantic_group in valid_groups
@@ -421,7 +504,10 @@ def _diagnose_missing_reason(
                 any_truncated = True
             else:
                 any_loss_band = True
-        elif poly.intersects(retained_poly) and poly.intersection(retained_poly).area > inter_area_tol:
+        elif (
+            poly.intersects(retained_poly)
+            and poly.intersection(retained_poly).area > inter_area_tol
+        ):
             if inst.observation_state == ObservationState.PARTIAL:
                 any_truncated = True
             else:

@@ -13,13 +13,16 @@ from backend.engine.containment import (
     _unit_scale,
     check_master_consistency,
     realize_instances_for_scenario,
+    scale_polygon_to_geometry_units,
     to_geometry_units,
 )
 from backend.engine.topology import (
     SeparationEventSpec,
     enumerate_connected_events,
     enumerate_rectangular_events,
+    filter_connected_stock,
     route_execution_mode,
+    sample_events_stratified,
 )
 from shared.schemas import (
     AuditPlan,
@@ -68,6 +71,7 @@ def verify_candidate_independently(
     claimed_joint_successes: int | None = None,
     baseline_instances: Sequence[Instance] | None = None,
     events: Sequence[SeparationEventSpec] | None = None,
+    event_weights: Sequence[float] | None = None,
 ) -> None:
     """Rebuild footprints and verify counts, masks, anchors, collisions, areas, floors, and scores independently.
 
@@ -85,7 +89,11 @@ def verify_candidate_independently(
                 continue
             if b_inst.permission == PlacementPermission.LOCKED:
                 cand_inst = active_by_id.get(b_inst.instance_id)
-                if cand_inst is None or cand_inst.polygon != b_inst.polygon or cand_inst.raw != b_inst.raw:
+                if (
+                    cand_inst is None
+                    or cand_inst.polygon != b_inst.polygon
+                    or cand_inst.raw != b_inst.raw
+                ):
                     raise VerificationDiscrepancyError(
                         f"Missing or modified locked baseline instance: {b_inst.instance_id!r}"
                     )
@@ -104,14 +112,20 @@ def verify_candidate_independently(
     if process_profile.anchors:
         anchors_by_layer: dict[LayerType, list[Polygon]] = defaultdict(list)
         for anc in process_profile.anchors:
-            anchors_by_layer[anc.layer].append(_poly_to_shapely(anc.polygon))
+            anchors_by_layer[anc.layer].append(
+                scale_polygon_to_geometry_units(
+                    anc.polygon, process_profile.unit, geometry.unit, field_name="anchor.polygon"
+                )
+            )
         for inst in active:
             if inst.permission == PlacementPermission.LOCKED:
                 continue
             layer_anchors = anchors_by_layer.get(inst.layer, [])
             if layer_anchors:
                 ipoly = _poly_to_shapely(inst.polygon)
-                if not any(_is_covered(ap, ipoly, geometry_unit=geometry.unit) for ap in layer_anchors):
+                if not any(
+                    _is_covered(ap, ipoly, geometry_unit=geometry.unit) for ap in layer_anchors
+                ):
                     raise VerificationDiscrepancyError(
                         f"Movable instance {inst.instance_id!r} lies outside all approved AnchorSites on layer {inst.layer.value}"
                     )
@@ -123,9 +137,21 @@ def verify_candidate_independently(
     scale = _unit_scale(geometry.unit)
     overlap_area_tol = 1e-9 * scale * scale
     dist_tol = 1e-9 * scale
-    reserved_polys = [_poly_to_shapely(rf) for rf in process_profile.reserved_fixtures]
+    reserved_polys = [
+        scale_polygon_to_geometry_units(
+            rf, process_profile.unit, geometry.unit, field_name="reserved_fixture"
+        )
+        for rf in process_profile.reserved_fixtures
+    ]
     mask_unions: dict[str, object] = {
-        lk: unary_union([_poly_to_shapely(mp) for mp in mps])
+        lk: unary_union(
+            [
+                scale_polygon_to_geometry_units(
+                    mp, process_profile.unit, geometry.unit, field_name="printable_mask"
+                )
+                for mp in mps
+            ]
+        )
         for lk, mps in process_profile.printable_masks.items()
         if mps
     }
@@ -189,7 +215,9 @@ def verify_candidate_independently(
         for (layer, gkey), members in grouped_movable.items():
             field_names = frozenset(m.type.value for m in members)
             grp_arg = None if gkey.startswith("single:") else gkey
-            matched = _match_template_for_group(grp_arg, layer, field_names, process_profile.text_templates)
+            matched = _match_template_for_group(
+                grp_arg, layer, field_names, process_profile.text_templates
+            )
             if matched is not None:
                 area_used[layer.value] += matched.allocated_area_mm2
             else:
@@ -198,7 +226,9 @@ def verify_candidate_independently(
                         f"Cannot convert uncalibrated polygon area in {geometry.unit!r} into mm^2"
                     )
                 area_scale = scale * scale
-                area_used[layer.value] += sum(_poly_to_shapely(m.polygon).area for m in members) / area_scale
+                area_used[layer.value] += (
+                    sum(_poly_to_shapely(m.polygon).area for m in members) / area_scale
+                )
 
         for l_key, limit_mm2 in process_profile.area_limits_mm2.items():
             if area_used.get(l_key, 0.0) > limit_mm2 + 1e-6:
@@ -215,15 +245,61 @@ def verify_candidate_independently(
     if needs_event_eval:
         if events is not None:
             ev_list = list(events)
+            weights = (
+                list(event_weights)
+                if event_weights is not None
+                else [plan.event_weights.get(e.event_id, 1.0) for e in ev_list]
+            )
         else:
             mode = route_execution_mode(geometry, plan.execution_mode, plan.limits)
-            if mode == ExecutionMode.RECTANGULAR:
+            active_pops = (
+                [PopulationProfile.RECTANGULAR]
+                if mode == ExecutionMode.RECTANGULAR
+                else list(plan.populations)
+            )
+            primary_pop = next(
+                (
+                    k
+                    for k in (
+                        PopulationProfile.ALL_CONNECTED,
+                        PopulationProfile.RECTANGULAR,
+                        PopulationProfile.CONNECTED_STOCK,
+                    )
+                    if k in active_pops
+                ),
+                active_pops[0],
+            )
+            if primary_pop == PopulationProfile.RECTANGULAR:
                 ev_list = enumerate_rectangular_events(geometry)
+                weights = [plan.event_weights.get(e.event_id, 1.0) for e in ev_list]
             else:
-                cap = plan.limits.max_events_interactive if mode in (ExecutionMode.SAMPLED, ExecutionMode.STREAMED) else None
-                ev_list = enumerate_connected_events(geometry, max_events=cap)
+                cap = (
+                    plan.limits.max_events_interactive
+                    if mode in (ExecutionMode.SAMPLED, ExecutionMode.STREAMED)
+                    else None
+                )
+                all_conn = enumerate_connected_events(geometry, max_events=cap)
+                base_ev = (
+                    filter_connected_stock(all_conn)
+                    if primary_pop == PopulationProfile.CONNECTED_STOCK
+                    else all_conn
+                )
+                if mode == ExecutionMode.SAMPLED:
+                    target_n = plan.sampling_size or min(
+                        500, plan.limits.max_events_interactive, len(base_ev)
+                    )
+                    strat = sample_events_stratified(
+                        base_ev,
+                        target_sample_size=target_n,
+                        seed=plan.sampling_seed or 42,
+                        protected_event_ids=set(plan.baseline_floors.pinned_event_ids),
+                    )
+                    ev_list = [s.event for s in strat]
+                    weights = [s.weight for s in strat]
+                else:
+                    ev_list = base_ev
+                    weights = [plan.event_weights.get(e.event_id, 1.0) for e in ev_list]
 
-        weights = [plan.event_weights.get(e.event_id, 1.0) for e in ev_list]
         cand_cache = _PieceEvaluatorCache(
             geometry=geometry,
             instances=active,
@@ -234,11 +310,17 @@ def verify_candidate_independently(
         cand_sum, cand_out, cand_joint, _ = _summarize_population(
             PopulationProfile.ALL_CONNECTED, ev_list, weights, plan.joint_scenarios, cand_cache
         )
-        if claimed_outgoing_successes is not None and cand_sum.outgoing_successes != claimed_outgoing_successes:
+        if (
+            claimed_outgoing_successes is not None
+            and cand_sum.outgoing_successes != claimed_outgoing_successes
+        ):
             raise VerificationDiscrepancyError(
                 f"Independent outgoing count {cand_sum.outgoing_successes} != claimed {claimed_outgoing_successes}"
             )
-        if claimed_joint_successes is not None and cand_sum.joint_successes != claimed_joint_successes:
+        if (
+            claimed_joint_successes is not None
+            and cand_sum.joint_successes != claimed_joint_successes
+        ):
             raise VerificationDiscrepancyError(
                 f"Independent joint count {cand_sum.joint_successes} != claimed {claimed_joint_successes}"
             )
@@ -255,7 +337,10 @@ def verify_candidate_independently(
                 PopulationProfile.ALL_CONNECTED, ev_list, weights, plan.joint_scenarios, base_cache
             )
             floors = plan.baseline_floors
-            if floors.protect_outgoing_overall and cand_sum.outgoing_successes < base_sum.outgoing_successes:
+            if (
+                floors.protect_outgoing_overall
+                and cand_sum.outgoing_successes < base_sum.outgoing_successes
+            ):
                 raise VerificationDiscrepancyError(
                     f"Baseline floor violated: outgoing {cand_sum.outgoing_successes} < {base_sum.outgoing_successes}"
                 )
@@ -280,8 +365,12 @@ def verify_candidate_independently(
                     f"Baseline floor violated: joint {cand_sum.joint_successes} < {base_sum.joint_successes}"
                 )
             if floors.pin_prior_successes:
-                lost_o = [eid for eid, ok in base_out.items() if ok and not cand_out.get(eid, False)]
-                lost_j = [eid for eid, ok in base_joint.items() if ok and not cand_joint.get(eid, False)]
+                lost_o = [
+                    eid for eid, ok in base_out.items() if ok and not cand_out.get(eid, False)
+                ]
+                lost_j = [
+                    eid for eid, ok in base_joint.items() if ok and not cand_joint.get(eid, False)
+                ]
                 if lost_o or lost_j:
                     raise VerificationDiscrepancyError(
                         f"Baseline floor violated: pinned successes lost ({len(lost_o)} outgoing, {len(lost_j)} joint)"
