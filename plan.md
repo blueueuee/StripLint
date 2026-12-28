@@ -5,7 +5,7 @@
 ## 0. Locked Stack & Decisions
 - **Backend:** Python (`uv`), FastAPI, Pydantic v2, Google OR-Tools CP-SAT, Shapely, OpenCV, `google-genai` (`gemini-helium` → `gemini-4-neon` retry)
 - **Frontend:** Vite, React, TypeScript, Tailwind CSS — UI layout/3D choices owned by **Kesav** (suggested: 2D SVG overlays + optional lightweight 3D flip/preview card)
-- **Data:** Synthetic `2×5` strips generated in Python (clean, glare, blur, rotated) + authorized physical strips in a separate observational arm
+- **Data:** Synthetic `2×5` strips generated in Python (clean, glare, blur, rotated) as the exact `pytest` oracle and fast demo fixture + authorized physical strips in a separate observational arm. All schemas, vision prompts, and engine code stay **grid-agnostic** (arbitrary `r × c` / cell graph, zero hardcoded `10` cells or `A–J`), with automatic mode routing (`exhaustive` / `streamed` / `rectangular` / `sampled`).
 - **Deploy:** Local-first (`FastAPI` + `Vite`) → single-container Cloud Run deploy at **CP4**
 - **Repo Privacy:** Commit `AGENTS.md`, RPI docs, `.agents/skills/`; keep `StripLint_Technical_Report_v3.pdf` and `gemini_4_buildathon_playbook.md` ignored in `.gitignore`
 

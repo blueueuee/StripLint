@@ -18,6 +18,7 @@ A packaging artwork audit tool for split blister strips. Given a strip image or 
 4. **No secret leaks or unapproved uploads:** Never commit API keys or real patient/confidential pack data. Use synthetic blister strips for demos unless authorized.
 5. **Immutable revisions:** A reviewer edit creates a new `SourceRevision` and invalidates downstream masks, events, scores, and candidates.
 6. **Three-state field outcomes:** Every field on every component is strictly `PRESERVED`, `MISSING`, or `UNKNOWN` (never award success credit to `UNKNOWN` or a guess).
+7. **Grid-agnostic from Day 1:** All schemas, vision prompts, and engine code must support arbitrary `r × c` grids or cell graphs (zero hardcoded `10` cells / `A–J`). Use `2×5` strictly as a `pytest` oracle and fast demo fixture; route larger strips automatically across `exhaustive`, `streamed`, `rectangular`, and `sampled` modes (Technical Report p. 29).
 
 ## Reference Check Values (2×5 Strip, Unrestricted Shared-Edge Model)
 All geometry/solver implementations must reproduce these exact numbers (Technical Report pp. 10, 14, 25–27):
