@@ -1,0 +1,117 @@
+{
+  "skills": {
+    "architect": {
+      "commit": "8b6f0a1f7f2bb11009816b76701f03ed5ebb56c7",
+      "computedHash": "54a9011efab913c311ebc54b1ba8f8832c0c36fe4d3d8cd17cf4876ffe7c9b63",
+      "installMode": "copy",
+      "skillPath": "skills/architect/SKILL.md",
+      "source": "backnotprop/pstack",
+      "sourceType": "github"
+    },
+    "cloud-run-basics": {
+      "commit": "d2539b36e10eaa0bdf82cd317e7c2474e36b86a1",
+      "computedHash": "22569bd006d4691dea55dca8b2862af731805019a79e2d106926345649f0d13f",
+      "installMode": "copy",
+      "skillPath": "skills/cloud/cloud-run-basics/SKILL.md",
+      "source": "google/skills",
+      "sourceType": "github"
+    },
+    "code-review-and-quality": {
+      "commit": "702dac3bb2282d8c88c003acb15070e21331cd08",
+      "computedHash": "ccb3124b9ab127198bc486f9eee698633dd5edd3e0e02237f64c69e1766c173b",
+      "installMode": "copy",
+      "skillPath": "skills/code-review-and-quality/SKILL.md",
+      "source": "addyosmani/agent-skills",
+      "sourceType": "github"
+    },
+    "cook-mode": {
+      "commit": "a1f7f03bb42a1e83f196905018f3c8febba28ef8",
+      "computedHash": "df29e7df48506e0ce910364c7abf013f1e5a7ca9ad77869008dfe71ba9c789f8",
+      "installMode": "copy",
+      "skillPath": "skills/cook-mode/SKILL.md",
+      "source": "lucifertrj/xqcstack",
+      "sourceType": "github"
+    },
+    "fastapi": {
+      "commit": "daed8bb9bb6b89cfff877aa7014fe82d6352add1",
+      "computedHash": "444555d7e48d591b31a658d8eab3037ca80653973de7b21c542e8eb6e8ca7aa5",
+      "installMode": "copy",
+      "skillPath": "fastapi/.agents/skills/fastapi/SKILL.md",
+      "source": "fastapi/fastapi",
+      "sourceType": "github"
+    },
+    "gemini-api-dev": {
+      "commit": "f4f25e3c8b55af599231b0a00f97dfd56d031cb2",
+      "computedHash": "5bc1314f484d47bcce05c7ad47a2f77709756a2bf57a93c663842306d78be429",
+      "installMode": "copy",
+      "skillPath": "skills/gemini-api-dev/SKILL.md",
+      "source": "google-gemini/gemini-skills",
+      "sourceType": "github"
+    },
+    "good-cop-bad-cop": {
+      "commit": "a1f7f03bb42a1e83f196905018f3c8febba28ef8",
+      "computedHash": "5a21af7145877527bc2433aa3172bb03b1dfd0daa916b136c1b286f3b6ee0d03",
+      "installMode": "copy",
+      "skillPath": "skills/good-cop-bad-cop/SKILL.md",
+      "source": "lucifertrj/xqcstack",
+      "sourceType": "github"
+    },
+    "security-and-hardening": {
+      "commit": "702dac3bb2282d8c88c003acb15070e21331cd08",
+      "computedHash": "c63bd277409dea8d7fc37112a5f0b7dd8883441966a95c1a1888ab10fc1c46b7",
+      "installMode": "copy",
+      "skillPath": "skills/security-and-hardening/SKILL.md",
+      "source": "addyosmani/agent-skills",
+      "sourceType": "github"
+    },
+    "systematic-debugging": {
+      "commit": "522986dabe61efd8bee711a6ffe30df679cf6195",
+      "computedHash": "14693affd1af7c3c480d49856f25f3315dd19c418d9ec554da4890f533825153",
+      "installMode": "copy",
+      "skillPath": "skills/systematic-debugging/SKILL.md",
+      "source": "obra/superpowers",
+      "sourceType": "github"
+    },
+    "test-driven-development": {
+      "commit": "522986dabe61efd8bee711a6ffe30df679cf6195",
+      "computedHash": "2782702b2cf69ace085ed30d067b6f8bfd2d777ad51770fc5bdae9cb5c1b5c04",
+      "installMode": "copy",
+      "skillPath": "skills/test-driven-development/SKILL.md",
+      "source": "obra/superpowers",
+      "sourceType": "github"
+    },
+    "unslop": {
+      "commit": "8b6f0a1f7f2bb11009816b76701f03ed5ebb56c7",
+      "computedHash": "16b4c6af803d25028b40af775bc42a1c9ce85c741c7d117054c781f8e40d6f47",
+      "installMode": "copy",
+      "skillPath": "skills/unslop/SKILL.md",
+      "source": "backnotprop/pstack",
+      "sourceType": "github"
+    },
+    "vercel-react-best-practices": {
+      "commit": "18e8440f8e9eebe072fe1617bf19af957e942a97",
+      "computedHash": "5b2570ca07db182833ba721f0f2c4482370a91a2d4b494050c3388fb8efe6a05",
+      "installMode": "copy",
+      "skillPath": "skills/react-best-practices/SKILL.md",
+      "source": "vercel-labs/agent-skills",
+      "sourceType": "github"
+    },
+    "verification-before-completion": {
+      "commit": "522986dabe61efd8bee711a6ffe30df679cf6195",
+      "computedHash": "09b0e3a4689c1c38a3b8fc6ef57a1d4165aa33c0013d546dbde9dd348941a319",
+      "installMode": "copy",
+      "skillPath": "skills/verification-before-completion/SKILL.md",
+      "source": "obra/superpowers",
+      "sourceType": "github"
+    },
+    "web-design-guidelines": {
+      "commit": "18e8440f8e9eebe072fe1617bf19af957e942a97",
+      "computedHash": "5994e4cfd86144903d2ba750f862b9e36af15e3297aac983679e347b99f6cb71",
+      "installMode": "copy",
+      "skillPath": "skills/web-design-guidelines/SKILL.md",
+      "source": "vercel-labs/agent-skills",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}
