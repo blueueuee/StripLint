@@ -4,7 +4,7 @@ import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
-from backend.engine.containment import _poly_to_shapely, build_retained_polygon
+from backend.engine.containment import _is_covered, _poly_to_shapely, build_retained_polygon
 from backend.engine.topology import SeparationEventSpec, enumerate_connected_events
 from shared.schemas import (
     AnchorSite,
@@ -136,7 +136,7 @@ def compute_bipartite_singleton_bound(
     for a_idx, anc in enumerate(anchors):
         anc_poly = _poly_to_shapely(anc.polygon)
         for c_idx, cid in enumerate(cell_ids):
-            if anc.cell_id == cid or cell_polys[cid].covers(anc_poly):
+            if anc.cell_id == cid or _is_covered(cell_polys[cid], anc_poly, geometry_unit=geometry.unit):
                 adj[c_idx].append(a_idx)
 
     match_right: dict[int, int] = {}

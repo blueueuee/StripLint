@@ -202,6 +202,7 @@ class _PieceEvaluatorCache:
             required_fields=self.required_fields,
             role=role,
             clearance_um=self.clearance_um,
+            geometry_unit=self.geometry.unit,
             mandatory_prefixes=self.mandatory_prefixes,
         )
         self._comp_cache[key] = comp

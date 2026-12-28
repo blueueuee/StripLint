@@ -10,8 +10,10 @@ from backend.engine.audit import _PieceEvaluatorCache, _summarize_population, _v
 from backend.engine.containment import (
     _is_covered,
     _poly_to_shapely,
+    _unit_scale,
     check_master_consistency,
     realize_instances_for_scenario,
+    to_geometry_units,
 )
 from backend.engine.topology import (
     SeparationEventSpec,
@@ -109,13 +111,18 @@ def verify_candidate_independently(
             layer_anchors = anchors_by_layer.get(inst.layer, [])
             if layer_anchors:
                 ipoly = _poly_to_shapely(inst.polygon)
-                if not any(_is_covered(ap, ipoly) for ap in layer_anchors):
+                if not any(_is_covered(ap, ipoly, geometry_unit=geometry.unit) for ap in layer_anchors):
                     raise VerificationDiscrepancyError(
                         f"Movable instance {inst.instance_id!r} lies outside all approved AnchorSites on layer {inst.layer.value}"
                     )
 
     # 4. Verify printable_masks, reserved fixtures, and pairwise non-overlap across ALL joint scenarios
-    clearance_mm = process_profile.clearance_um / 1000.0
+    clearance = to_geometry_units(
+        process_profile.clearance_um, "um", geometry.unit, field_name="clearance_um"
+    )
+    scale = _unit_scale(geometry.unit)
+    overlap_area_tol = 1e-9 * scale * scale
+    dist_tol = 1e-9 * scale
     reserved_polys = [_poly_to_shapely(rf) for rf in process_profile.reserved_fixtures]
     mask_unions: dict[str, object] = {
         lk: unary_union([_poly_to_shapely(mp) for mp in mps])
@@ -134,15 +141,15 @@ def verify_candidate_independently(
             # Printable mask check (for non-locked objects when mask is declared for their layer)
             if inst.permission != PlacementPermission.LOCKED and inst.layer.value in mask_unions:
                 mask_geom = mask_unions[inst.layer.value]
-                if not _is_covered(mask_geom, poly):  # type: ignore[arg-type]
+                if not _is_covered(mask_geom, poly, geometry_unit=geometry.unit):  # type: ignore[arg-type]
                     raise VerificationDiscrepancyError(
                         f"Instance {inst.instance_id!r} violates printable_masks on layer {inst.layer.value} "
                         f"in scenario {u.scenario_id!r}"
                     )
 
             for r_poly in reserved_polys:
-                if poly.intersection(r_poly).area > 1e-9 or (
-                    clearance_mm > 0 and poly.distance(r_poly) < clearance_mm - 1e-9
+                if poly.intersection(r_poly).area > overlap_area_tol or (
+                    clearance > 0 and poly.distance(r_poly) < clearance - dist_tol
                 ):
                     raise VerificationDiscrepancyError(
                         f"Instance {inst.instance_id!r} collides with reserved fixture in scenario {u.scenario_id!r}"
@@ -162,8 +169,8 @@ def verify_candidate_independently(
                     if same_packet:
                         continue
                     overlap = poly_a.intersection(poly_b).area
-                    too_close = clearance_mm > 0 and poly_a.distance(poly_b) < clearance_mm - 1e-9
-                    if overlap > 1e-9 or too_close:
+                    too_close = clearance > 0 and poly_a.distance(poly_b) < clearance - dist_tol
+                    if overlap > overlap_area_tol or too_close:
                         raise VerificationDiscrepancyError(
                             f"Placement overlap/conflict on layer {layer.value} between "
                             f"{inst_a.instance_id!r} and {inst_b.instance_id!r} in scenario {u.scenario_id!r}"
@@ -186,7 +193,12 @@ def verify_candidate_independently(
             if matched is not None:
                 area_used[layer.value] += matched.allocated_area_mm2
             else:
-                area_used[layer.value] += sum(_poly_to_shapely(m.polygon).area for m in members)
+                if geometry.unit not in ("mm", "um"):
+                    raise ValueError(
+                        f"Cannot convert uncalibrated polygon area in {geometry.unit!r} into mm^2"
+                    )
+                area_scale = scale * scale
+                area_used[layer.value] += sum(_poly_to_shapely(m.polygon).area for m in members) / area_scale
 
         for l_key, limit_mm2 in process_profile.area_limits_mm2.items():
             if area_used.get(l_key, 0.0) > limit_mm2 + 1e-6:

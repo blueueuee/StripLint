@@ -175,6 +175,7 @@ def _eval_piece_complete(
         required_fields=required_fields,
         role=ComponentRole.OUTGOING,
         clearance_um=clearance_um,
+        geometry_unit=geometry.unit,
         mandatory_prefixes=prefixes,
     )
     return comp.is_complete

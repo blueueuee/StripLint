@@ -20,6 +20,7 @@ from backend.engine.containment import (
     evaluate_component,
     evaluate_event,
     realize_instances_for_scenario,
+    to_geometry_units,
 )
 from backend.engine.replay import (
     QuantitySequenceSummary,
@@ -100,6 +101,7 @@ __all__ = [
     "sample_events_stratified",
     "solve_minimum_packets_for_target",
     "solve_packet_cpsat",
+    "to_geometry_units",
     "validate_design",
     "verify_candidate_independently",
 ]

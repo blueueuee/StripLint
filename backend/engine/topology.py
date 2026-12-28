@@ -66,15 +66,19 @@ def _to_shapely_poly(points: list[object]) -> Polygon:
     return Polygon([(p.x, p.y) for p in points])  # type: ignore[attr-defined]
 
 
-def build_cell_graph(geometry: StripGeometry, eps: float = 1e-6) -> CellGraph:
+def build_cell_graph(geometry: StripGeometry, eps: float | None = None) -> CellGraph:
     """Validate and construct the positive-length shared-edge cell graph (Report pp. 10, 22)."""
+    scale = 1000.0 if geometry.unit == "um" else 1.0
+    len_eps = eps if eps is not None else 1e-6 * scale
+    area_eps = eps if eps is not None else 1e-6 * scale * scale
+
     cell_ids = tuple(c.cell_id for c in geometry.cells)
     id_to_index = {cid: idx for idx, cid in enumerate(cell_ids)}
     n = len(cell_ids)
 
     polys = [_to_shapely_poly(c.polygon.points) for c in geometry.cells]
     for cid, poly in zip(cell_ids, polys, strict=True):
-        if not poly.is_valid or poly.area <= eps:
+        if not poly.is_valid or poly.area <= area_eps:
             raise TopologyValidationError(f"Cell {cid!r} has invalid or zero-area polygon")
 
     full_union = unary_union(polys)
@@ -101,12 +105,12 @@ def build_cell_graph(geometry: StripGeometry, eps: float = 1e-6) -> CellGraph:
     for i, j in candidate_pairs:
         inter = polys[i].boundary.intersection(polys[j].boundary)
         shared_len = inter.length
-        if geometry.neighbor_pairs and shared_len <= eps:
+        if geometry.neighbor_pairs and shared_len <= len_eps:
             raise TopologyValidationError(
                 f"Neighbor pair ({cell_ids[i]!r}, {cell_ids[j]!r}) has zero-length shared boundary "
                 "(corner/diagonal contact cannot connect pieces)"
             )
-        if shared_len > eps:
+        if shared_len > len_eps:
             adj_sets[i].add(j)
             adj_sets[j].add(i)
             key = (i, j)

@@ -22,11 +22,14 @@ from backend.engine.audit import (
 )
 from backend.engine.bounds import compute_bipartite_singleton_bound, compute_scarcity_bound
 from backend.engine.containment import (
+    GeometryUnit,
     _is_covered,
     _poly_to_shapely,
+    _unit_scale,
     build_retained_polygon,
     check_master_consistency,
     realize_instances_for_scenario,
+    to_geometry_units,
 )
 from backend.engine.topology import (
     SeparationEventSpec,
@@ -346,6 +349,8 @@ class _CandidateSlot:
 def _group_baseline_movable(
     movable_base: Sequence[Instance],
     anchors: Sequence[AnchorSite],
+    *,
+    geometry_unit: GeometryUnit = "mm",
 ) -> list[tuple[str, list[Instance]]]:
     """Group baseline movable instances cleanly even when semantic_group or cell_hint is omitted."""
     anchor_polys = [(a.anchor_id, _poly_to_shapely(a.polygon)) for a in anchors]
@@ -356,7 +361,10 @@ def _group_baseline_movable(
             key = f"grp:{inst.semantic_group}"
         else:
             ipoly = _poly_to_shapely(inst.polygon)
-            hit_anc = next((aid for aid, ap in anchor_polys if _is_covered(ap, ipoly)), None)
+            hit_anc = next(
+                (aid for aid, ap in anchor_polys if _is_covered(ap, ipoly, geometry_unit=geometry_unit)),
+                None,
+            )
             if hit_anc is not None:
                 key = f"anc:{hit_anc}"
             elif inst.cell_hint:
@@ -371,6 +379,8 @@ def _group_baseline_movable(
 def _synthesize_candidates(
     baseline_instances: Sequence[Instance],
     process_profile: ProcessProfile,
+    *,
+    geometry_unit: GeometryUnit = "mm",
 ) -> tuple[list[Instance], list[_CandidateSlot], list[list[int]]]:
     """Separate locked instances from valid (anchor, template) candidates & match original site groups.
 
@@ -387,8 +397,11 @@ def _synthesize_candidates(
         ):
             approved_text[i.type] = (i.approved_value_ref or i.raw or "").strip()
 
+    scale = _unit_scale(geometry_unit)
     tpl_map = {t.template_id: t for t in process_profile.text_templates}
-    orig_groups = _group_baseline_movable(movable_base, process_profile.anchors)
+    orig_groups = _group_baseline_movable(
+        movable_base, process_profile.anchors, geometry_unit=geometry_unit
+    )
     orig_group_polys: list[tuple[str, set[FieldType], list[Polygon]]] = [
         (gkey, {m.type for m in members}, [_poly_to_shapely(m.polygon) for m in members])
         for gkey, members in orig_groups
@@ -409,8 +422,10 @@ def _synthesize_candidates(
         anc_h = ay1 - ay0
 
         for tpl in allowed_tpls:
+            tpl_w = to_geometry_units(tpl.width, tpl.unit, geometry_unit, field_name="template.width")
+            tpl_h = to_geometry_units(tpl.height, tpl.unit, geometry_unit, field_name="template.height")
             # Never shrink an approved template below its declared minimum (width, height) (Report p. 8)
-            if tpl.width > anc_w + 1e-6 or tpl.height > anc_h + 1e-6:
+            if tpl_w > anc_w + 1e-6 * scale or tpl_h > anc_h + 1e-6 * scale:
                 continue
 
             missing_fields = [ft.value for ft in tpl.fields if ft not in approved_text]
@@ -421,7 +436,7 @@ def _synthesize_candidates(
                 )
 
             n_f = len(tpl.fields)
-            band_h = tpl.height / max(1, n_f)
+            band_h = tpl_h / max(1, n_f)
             sub_insts: list[Instance] = []
             grp_id = f"cand-{anc.anchor_id}-{tpl.template_id}"
             for f_idx, ftype in enumerate(tpl.fields):
@@ -434,7 +449,7 @@ def _synthesize_candidates(
                         raw=approved_text[ftype],
                         approved_value_ref=approved_text[ftype],
                         semantic_group=grp_id,
-                        polygon=_rect(ax0, fy0, ax0 + tpl.width, fy1),
+                        polygon=_rect(ax0, fy0, ax0 + tpl_w, fy1),
                         layer=tpl.layer,
                         permission=PlacementPermission.MOVABLE,
                         observation_state=ObservationState.VISIBLE,
@@ -447,7 +462,9 @@ def _synthesize_candidates(
             is_orig = False
             tpl_fields_set = set(tpl.fields)
             for g_idx, (_, g_fields, g_polys) in enumerate(orig_group_polys):
-                if g_fields.issubset(tpl_fields_set) and all(_is_covered(anc_poly, gp) for gp in g_polys):
+                if g_fields.issubset(tpl_fields_set) and all(
+                    _is_covered(anc_poly, gp, geometry_unit=geometry_unit) for gp in g_polys
+                ):
                     is_orig = True
                     orig_group_matches[g_idx].append(cand_idx)
 
@@ -489,7 +506,9 @@ def _solve_field_cpsat_core(
 ) -> tuple[SolverProofStatus, list[Instance], float]:
     """Full field- & template-level OR-Tools CP-SAT model with exact Boolean equivalences & stage tie-breaks."""
     t0 = time.perf_counter()
-    locked_insts, candidates, orig_group_matches = _synthesize_candidates(baseline_instances, process_profile)
+    locked_insts, candidates, orig_group_matches = _synthesize_candidates(
+        baseline_instances, process_profile, geometry_unit=geometry.unit
+    )
     ev_list = list(events)
     scenarios = plan.joint_scenarios
     req_fields = plan.required_fields
@@ -528,7 +547,12 @@ def _solve_field_cpsat_core(
                 return SolverProofStatus.INFEASIBLE, [], time.perf_counter() - t0
             model.add(sum(x[idx] for idx in matched_indices) == 1)
 
-    clearance_mm = process_profile.clearance_um / 1000.0
+    clearance = to_geometry_units(
+        process_profile.clearance_um, "um", geometry.unit, field_name="clearance_um"
+    )
+    scale = _unit_scale(geometry.unit)
+    overlap_area_tol = 1e-9 * scale * scale
+    dist_tol = 1e-9 * scale
     reserved_polys = [_poly_to_shapely(rf) for rf in process_profile.reserved_fixtures]
     mask_unions: dict[str, object] = {
         lk: unary_union([_poly_to_shapely(mp) for mp in mps])
@@ -555,20 +579,20 @@ def _solve_field_cpsat_core(
             layer_mask = mask_unions.get(cand.template.layer.value)
             for ri in r_insts:
                 ipoly = _poly_to_shapely(ri.polygon)
-                if layer_mask is not None and not _is_covered(layer_mask, ipoly):  # type: ignore[arg-type]
+                if layer_mask is not None and not _is_covered(layer_mask, ipoly, geometry_unit=geometry.unit):  # type: ignore[arg-type]
                     invalid_site = True
                     break
                 for rpoly in reserved_polys:
-                    if ipoly.intersection(rpoly).area > 1e-9 or (
-                        clearance_mm > 0 and ipoly.distance(rpoly) < clearance_mm - 1e-9
+                    if ipoly.intersection(rpoly).area > overlap_area_tol or (
+                        clearance > 0 and ipoly.distance(rpoly) < clearance - dist_tol
                     ):
                         invalid_site = True
                         break
                 if invalid_site:
                     break
                 for lpoly in layer_locked:
-                    if ipoly.intersection(lpoly).area > 1e-9 or (
-                        clearance_mm > 0 and ipoly.distance(lpoly) < clearance_mm - 1e-9
+                    if ipoly.intersection(lpoly).area > overlap_area_tol or (
+                        clearance > 0 and ipoly.distance(lpoly) < clearance - dist_tol
                     ):
                         invalid_site = True
                         break
@@ -601,8 +625,8 @@ def _solve_field_cpsat_core(
                     continue
                 pi = _hull_of_instances(ri)
                 pj = _hull_of_instances(rj)
-                if pi.intersection(pj).area > 1e-9 or (
-                    clearance_mm > 0 and pi.distance(pj) < clearance_mm - 1e-9
+                if pi.intersection(pj).area > overlap_area_tol or (
+                    clearance > 0 and pi.distance(pj) < clearance - dist_tol
                 ):
                     conflict = True
                     break
@@ -636,8 +660,8 @@ def _solve_field_cpsat_core(
             )
             for sub in r_sub:
                 poly = _poly_to_shapely(sub.polygon)
-                if clearance_mm > 0:
-                    poly = poly.buffer(clearance_mm, cap_style="square", join_style="mitre", mitre_limit=10.0)
+                if clearance > 0:
+                    poly = poly.buffer(clearance, cap_style="square", join_style="mitre", mitre_limit=10.0)
                 cand_realized_polys.setdefault((u.scenario_id, idx, sub.type), []).append(poly)
 
     has_seam_loss = any(u.seam_loss_band > 0.0 for u in scenarios) or any(
@@ -687,7 +711,7 @@ def _solve_field_cpsat_core(
         for idx in range(len(candidates)):
             sub_polys = cand_realized_polys.get((sid, idx, ftype), [])
             # Use exact same _is_covered tolerance as containment.py / audit.py!
-            if any(_is_covered(ret_poly, sp) for sp in sub_polys):  # type: ignore[arg-type]
+            if any(_is_covered(ret_poly, sp, geometry_unit=geometry.unit) for sp in sub_polys):  # type: ignore[arg-type]
                 elig.append(idx)
 
         if not elig:
@@ -915,12 +939,35 @@ def _solve_field_cpsat_core(
     return final_status, selected, elapsed
 
 
+def _validate_profile_units(process_profile: ProcessProfile, geometry_unit: GeometryUnit) -> None:
+    """Reject non-zero physical profile constraints on uncalibrated ('px', 'normalized') geometries."""
+    if process_profile.clearance_um < 0:
+        raise ValueError(f"clearance_um must be >= 0, got {process_profile.clearance_um!r}")
+    to_geometry_units(process_profile.clearance_um, "um", geometry_unit, field_name="clearance_um")
+    if process_profile.repeat_pitch_mm is not None:
+        if not math.isfinite(process_profile.repeat_pitch_mm) or process_profile.repeat_pitch_mm <= 0.0:
+            raise ValueError(
+                f"repeat_pitch_mm must be finite and > 0, got {process_profile.repeat_pitch_mm!r}"
+            )
+        to_geometry_units(
+            process_profile.repeat_pitch_mm, "mm", geometry_unit, field_name="repeat_pitch_mm"
+        )
+    for tpl in process_profile.text_templates:
+        to_geometry_units(tpl.width, tpl.unit, geometry_unit, field_name="template.width")
+        to_geometry_units(tpl.height, tpl.unit, geometry_unit, field_name="template.height")
+    if process_profile.area_limits_mm2 and geometry_unit not in ("mm", "um"):
+        raise ValueError(
+            f"Cannot enforce physical area_limits_mm2 on uncalibrated geometry unit {geometry_unit!r}"
+        )
+
+
 def _ensure_evidence_and_digest(
     request: OptimizeRequest | BudgetRequest,
     required_ops: set[str],
 ) -> None:
-    """Enforce master consistency, EvidenceLevel gating, and fresh audit_digest match (Report pp. 5, 23, 30)."""
+    """Enforce master consistency, unit compatibility, EvidenceLevel gating, and fresh audit_digest match."""
     _validate_plan_inputs(request.plan)
+    _validate_profile_units(request.process_profile, request.geometry.unit)
     check_master_consistency(request.instances)
 
     permitted = allowed_operations(request.revision.evidence_level)
@@ -1080,6 +1127,8 @@ def run_optimize(request: OptimizeRequest) -> OptimizeResponse:
 def _compute_used_area_by_layer(
     selected_insts: Sequence[Instance],
     templates: Sequence[TextTemplate],
+    *,
+    geometry_unit: GeometryUnit = "mm",
 ) -> tuple[int, dict[str, float]]:
     """Compute exact per-layer movable template area and block count without cross-layer pooling (Report p. 15)."""
     movable = [
@@ -1109,7 +1158,12 @@ def _compute_used_area_by_layer(
         if matched is not None:
             area_by_layer[layer.value] += matched.allocated_area_mm2
         else:
-            area_by_layer[layer.value] += sum(_poly_to_shapely(m.polygon).area for m in members)
+            if geometry_unit not in ("mm", "um"):
+                raise ValueError(
+                    f"Cannot convert uncalibrated polygon area in {geometry_unit!r} into mm^2"
+                )
+            area_scale = _unit_scale(geometry_unit) ** 2
+            area_by_layer[layer.value] += sum(_poly_to_shapely(m.polygon).area for m in members) / area_scale
 
     return len(grouped), dict(area_by_layer)
 
@@ -1148,7 +1202,9 @@ def run_budget(request: BudgetRequest) -> BudgetResponse:
         for i in request.instances
         if i.review_state != ReviewState.REJECTED and i.permission != PlacementPermission.LOCKED
     ]
-    base_groups = _group_baseline_movable(base_movable, request.process_profile.anchors)
+    base_groups = _group_baseline_movable(
+        base_movable, request.process_profile.anchors, geometry_unit=request.geometry.unit
+    )
     base_block_count = len(base_groups)
 
     # Max single-template area per layer for relaxing layer caps during sweep (never cross-layer pooled)
@@ -1158,7 +1214,9 @@ def run_budget(request: BudgetRequest) -> BudgetResponse:
         max_tpl_area_by_layer[lk] = max(max_tpl_area_by_layer.get(lk, 0.0), tpl.allocated_area_mm2)
 
     # Compute true baseline area per layer (from area_limits_mm2 if set, else actual baseline movable usage)
-    _, actual_base_area_by_layer = _compute_used_area_by_layer(base_movable, request.process_profile.text_templates)
+    _, actual_base_area_by_layer = _compute_used_area_by_layer(
+        base_movable, request.process_profile.text_templates, geometry_unit=request.geometry.unit
+    )
     base_allowance_by_layer: dict[str, float] = {
         lk: request.process_profile.area_limits_mm2.get(lk, actual_base_area_by_layer.get(lk, 0.0))
         for lk in (set(request.process_profile.area_limits_mm2) | set(max_tpl_area_by_layer))
@@ -1233,7 +1291,7 @@ def run_budget(request: BudgetRequest) -> BudgetResponse:
             best_out_so_far = max(best_out_so_far, o_frac)
 
             used_blocks, used_area_by_layer = _compute_used_area_by_layer(
-                sel_insts, request.process_profile.text_templates
+                sel_insts, request.process_profile.text_templates, geometry_unit=request.geometry.unit
             )
             extra_blocks = max(0, used_blocks - base_block_count)
             # Per-layer extra area: static artwork slack can NEVER pay a coder-area deficit (Report p. 15)

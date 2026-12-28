@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
+from typing import Literal
 
 from shapely import affinity
 from shapely.geometry import LineString, Polygon
@@ -35,6 +36,48 @@ class MasterContradictionError(ValueError):
 
 MAX_REPEAT_TILES = 500
 
+GeometryUnit = Literal["mm", "um", "px", "normalized"]
+PhysicalUnit = Literal["mm", "um"]
+
+
+def _unit_scale(geometry_unit: GeometryUnit) -> float:
+    """Linear scale factor relative to millimetres (1000.0 for 'um', 1.0 otherwise)."""
+    return 1000.0 if geometry_unit == "um" else 1.0
+
+
+def to_geometry_units(
+    value: float,
+    from_unit: PhysicalUnit,
+    geometry_unit: GeometryUnit,
+    *,
+    field_name: str = "value",
+) -> float:
+    """Convert a physical distance ('mm' or 'um') into geometry_unit.
+
+    Zero values are permitted on uncalibrated ('px', 'normalized') geometries so
+    photo audits with zero tolerances continue to run; non-zero physical values
+    on uncalibrated geometries raise ValueError.
+    """
+    if from_unit not in ("mm", "um"):
+        raise ValueError(f"Unsupported source unit {from_unit!r} for {field_name}")
+    if geometry_unit not in ("mm", "um", "px", "normalized"):
+        raise ValueError(f"Unsupported geometry unit {geometry_unit!r} for {field_name}")
+    fval = float(value)
+    if not math.isfinite(fval):
+        raise ValueError(f"{field_name} must be finite, got {value!r}")
+    if fval == 0.0:
+        return 0.0
+    if geometry_unit not in ("mm", "um"):
+        raise ValueError(
+            f"Cannot convert physical {field_name}={value} {from_unit} "
+            f"into uncalibrated geometry unit {geometry_unit!r}"
+        )
+    if from_unit == geometry_unit:
+        return fval
+    if from_unit == "mm" and geometry_unit == "um":
+        return fval * 1000.0
+    return fval / 1000.0
+
 
 def _poly_to_shapely(poly: Polygon2D) -> Polygon:
     sp = Polygon([(p.x, p.y) for p in poly.points])
@@ -49,17 +92,30 @@ def _translate_poly2d(poly: Polygon2D, dx: float, dy: float) -> Polygon2D:
     return Polygon2D(points=[Point2D(x=p.x + dx, y=p.y + dy) for p in poly.points])
 
 
-def _is_covered(container: BaseGeometry, target: BaseGeometry, area_tol: float = 1e-12) -> bool:
-    """Exact closed containment allowing boundary touch (1 nm tolerance, fails at 1 um overrun)."""
+def _is_covered(
+    container: BaseGeometry,
+    target: BaseGeometry,
+    *,
+    geometry_unit: GeometryUnit = "mm",
+    area_tol: float | None = None,
+    dist_tol: float | None = None,
+) -> bool:
+    """Exact closed containment allowing boundary touch (1 nm² / 1 pm scaled to geometry_unit)."""
     if container.is_empty or target.is_empty:
         return False
+    scale = _unit_scale(geometry_unit)
+    eff_area_tol = area_tol if area_tol is not None else 1e-12 * scale * scale
+    eff_dist_tol = dist_tol if dist_tol is not None else 1e-9 * scale
     diff = target.difference(container)
     if diff.is_empty:
         return True
-    if diff.area > area_tol:
+    if diff.area > eff_area_tol:
         return False
-    # Guard degenerate zero-area spikes protruding beyond 1 pm (1e-9 mm)
-    return container.distance(diff) <= 1e-9 and target.hausdorff_distance(target.intersection(container)) <= 1e-9
+    # Guard degenerate zero-area spikes protruding beyond 1 pm (1e-9 mm, scaled by geometry_unit)
+    return (
+        container.distance(diff) <= eff_dist_tol
+        and target.hausdorff_distance(target.intersection(container)) <= eff_dist_tol
+    )
 
 
 def check_master_consistency(instances: Sequence[Instance]) -> None:
@@ -133,6 +189,12 @@ def realize_instances_for_scenario(
     repeat_pitch_mm: float | None = None,
 ) -> list[Instance]:
     """Apply scenario layer displacements and repeating-foil tiling without clipping (Report pp. 8-9)."""
+    pitch: float | None = None
+    if repeat_pitch_mm is not None:
+        if not math.isfinite(repeat_pitch_mm) or repeat_pitch_mm <= 0.0:
+            raise ValueError(f"repeat_pitch_mm must be finite and > 0, got {repeat_pitch_mm!r}")
+        pitch = to_geometry_units(repeat_pitch_mm, "mm", geometry.unit, field_name="repeat_pitch_mm")
+
     strip_poly = _poly_to_shapely(geometry.oriented_outline)
     min_x, _, max_x, _ = strip_poly.bounds
 
@@ -151,16 +213,15 @@ def realize_instances_for_scenario(
             else:
                 dx, dy = scenario.coder_dx, scenario.coder_dy
             realized.append(inst.model_copy(update={"polygon": _translate_poly2d(inst.polygon, dx, dy)}))
-        elif inst.layer == LayerType.REPEATING_FOIL and repeat_pitch_mm is not None and repeat_pitch_mm > 0.0:
+        elif inst.layer == LayerType.REPEATING_FOIL and pitch is not None:
             base_poly = _poly_to_shapely(inst.polygon)
             bx0, _, bx1, _ = base_poly.bounds
-            pitch = repeat_pitch_mm
             phi = scenario.phase_offset % pitch
             j_min = math.floor((min_x - bx1 - phi) / pitch) - 1
             j_max = math.ceil((max_x - bx0 - phi) / pitch) + 1
             if (j_max - j_min + 1) > MAX_REPEAT_TILES:
                 raise ValueError(
-                    f"repeat_pitch_mm={pitch} produces {j_max - j_min + 1} tiles across strip outline "
+                    f"repeat_pitch_mm={repeat_pitch_mm} produces {j_max - j_min + 1} tiles across strip outline "
                     f"(exceeds safety cap {MAX_REPEAT_TILES})"
                 )
             for j in range(j_min, j_max + 1):
@@ -200,11 +261,19 @@ def evaluate_component(
     role: ComponentRole = ComponentRole.OUTGOING,
     clearance_um: int = 0,
     position_uncertainty_mm: float = 0.0,
+    geometry_unit: GeometryUnit = "mm",
     mandatory_prefixes: dict[FieldType, str] | None = None,
     require_paired_name_strength: bool = False,
 ) -> ComponentOutcome:
     """Score one retained piece across all required fields under strict 3-state semantics (Report pp. 7, 11)."""
-    clearance_mm = clearance_um / 1000.0 if clearance_um > 0 else 0.0
+    if clearance_um < 0:
+        raise ValueError(f"clearance_um must be >= 0, got {clearance_um!r}")
+    if not math.isfinite(position_uncertainty_mm) or position_uncertainty_mm < 0.0:
+        raise ValueError(f"position_uncertainty_mm must be finite and >= 0, got {position_uncertainty_mm!r}")
+    clearance = to_geometry_units(clearance_um, "um", geometry_unit, field_name="clearance_um")
+    uncertainty = to_geometry_units(
+        position_uncertainty_mm, "mm", geometry_unit, field_name="position_uncertainty_mm"
+    )
     prefixes = mandatory_prefixes or {}
 
     active_instances = [i for i in instances if i.review_state != ReviewState.REJECTED]
@@ -219,12 +288,14 @@ def evaluate_component(
             continue
         all_by_field[inst.type].append(inst)
         poly = _poly_to_shapely(inst.polygon)
-        nominal_req = _expand_rect_or_poly(poly, clearance_mm)
-        pessimistic_req = _expand_rect_or_poly(poly, clearance_mm + position_uncertainty_mm)
+        nominal_req = _expand_rect_or_poly(poly, clearance)
+        pessimistic_req = _expand_rect_or_poly(poly, clearance + uncertainty)
 
-        covered_nominal = _is_covered(retained_poly, nominal_req)
+        covered_nominal = _is_covered(retained_poly, nominal_req, geometry_unit=geometry_unit)
         covered_pessimistic = (
-            covered_nominal if position_uncertainty_mm <= 0.0 else _is_covered(retained_poly, pessimistic_req)
+            covered_nominal
+            if uncertainty <= 0.0
+            else _is_covered(retained_poly, pessimistic_req, geometry_unit=geometry_unit)
         )
 
         # Check semantic completeness
@@ -292,7 +363,8 @@ def evaluate_component(
                 candidates=all_by_field[ftype],
                 retained_poly=retained_poly,
                 unclipped_poly=unclipped_poly,
-                clearance_mm=clearance_mm,
+                clearance=clearance,
+                geometry_unit=geometry_unit,
             )
             outcomes.append(
                 FieldOutcome(
@@ -323,27 +395,33 @@ def _diagnose_missing_reason(
     candidates: Sequence[Instance],
     retained_poly: BaseGeometry,
     unclipped_poly: BaseGeometry,
-    clearance_mm: float,
+    clearance: float,
+    *,
+    geometry_unit: GeometryUnit = "mm",
 ) -> MissingReason:
     if not candidates:
         return MissingReason.ABSENT_ON_SOURCE
 
+    scale = _unit_scale(geometry_unit)
+    inter_area_tol = 1e-12 * scale * scale
     any_loss_band = False
     any_severed = False
     any_truncated = False
 
     for inst in candidates:
         poly = _poly_to_shapely(inst.polygon)
-        req = _expand_rect_or_poly(poly, clearance_mm)
-        if _is_covered(retained_poly, req):
+        req = _expand_rect_or_poly(poly, clearance)
+        if _is_covered(retained_poly, req, geometry_unit=geometry_unit):
             # Geometrically intact inside retained piece, but failed semantic/prefix/pairing context
             any_truncated = True
-        elif _is_covered(unclipped_poly, poly) and not _is_covered(retained_poly, req):
+        elif _is_covered(unclipped_poly, poly, geometry_unit=geometry_unit) and not _is_covered(
+            retained_poly, req, geometry_unit=geometry_unit
+        ):
             if inst.observation_state == ObservationState.PARTIAL:
                 any_truncated = True
             else:
                 any_loss_band = True
-        elif poly.intersects(retained_poly) and poly.intersection(retained_poly).area > 1e-12:
+        elif poly.intersects(retained_poly) and poly.intersection(retained_poly).area > inter_area_tol:
             if inst.observation_state == ObservationState.PARTIAL:
                 any_truncated = True
             else:
@@ -398,6 +476,7 @@ def evaluate_event(
         role=ComponentRole.OUTGOING,
         clearance_um=clearance_um,
         position_uncertainty_mm=position_uncertainty_mm,
+        geometry_unit=geometry.unit,
         mandatory_prefixes=mandatory_prefixes,
         require_paired_name_strength=require_paired_name_strength,
     )
@@ -422,6 +501,7 @@ def evaluate_event(
             role=ComponentRole.STOCK,
             clearance_um=clearance_um,
             position_uncertainty_mm=position_uncertainty_mm,
+            geometry_unit=geometry.unit,
             mandatory_prefixes=mandatory_prefixes,
             require_paired_name_strength=require_paired_name_strength,
         )
