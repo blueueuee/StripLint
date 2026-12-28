@@ -561,14 +561,14 @@ class TestPhysicalUnitTrimLossAndScenarioParity:
         assert mm_out.component_outcome.status == ComponentStatus.FAILED_MISSING
         assert um_out.component_outcome.status == ComponentStatus.FAILED_MISSING
 
-        # C+H is [40..60] x [0..40] mm inside a [0..100] x [0..40] strip.
-        # Outer strip trim of 2.5 mm removes [0..2.5] and [37.5..40] along outer y edges
-        # (and leaves internal x=40/60 cut seams to extra_seam_loss_mm): 20 * (40 - 5) = 700 mm^2.
-        # Accept either outer-y-only (700) or full-perimeter (525) explicitly via exact match.
+        # C+H is [40..60] x [0..40] mm inside strip [0..100] x [0..40] mm.
+        # outer_trim_mm=2.5 removes only the outer top/bottom 2.5 mm margins ([0..2.5] and
+        # [37.5..40]), leaving 20.0 * 35.0 = 700.0 mm^2 (700_000_000.0 um^2).
         mm_area = mm_out.retained_geometry.area
         um_area = um_out.retained_geometry.area
+        assert mm_area == pytest.approx(700.0, abs=1e-3)
+        assert um_area == pytest.approx(700_000_000.0, rel=1e-6)
         assert um_area / mm_area == pytest.approx(1_000_000.0, rel=1e-6)
-        assert mm_area in (pytest.approx(700.0, abs=1e-3), pytest.approx(525.0, abs=1e-3))
 
     def test_extra_seam_loss_mm_cuts_text_equally_in_mm_and_um(self) -> None:
         mm_snap = build_canonical_2x5_design("CG")
