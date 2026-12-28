@@ -131,6 +131,11 @@ class TestPromptContract:
         assert "tool" in text and ("search" in text or "code execution" in text)
         # (13) return only required structured JSON schema
         assert "json" in text and "schema" in text
+        # P1-1 general-purpose prompt hardening checks (zero hardcoded drug/lot names)
+        assert "handwrit" in text
+        assert "composition" in text or "ingredient" in text
+        assert "license" in text and "artwork" in text
+        assert "qr" in text or "barcode" in text
 
     def test_build_extraction_prompt_modes_and_zero_gt_leakage(self) -> None:
         p1 = build_extraction_prompt("view-001", pass_kind="first_pass")
@@ -323,6 +328,15 @@ class TestVisionClients:
                 ),
                 "refusal",
             ),
+            (
+                SimpleNamespace(
+                    status="cancelled",
+                    output_text=None,
+                    errors=[SimpleNamespace(code="CANCELLED", message="Client cancelled request")],
+                    usage=None,
+                ),
+                "cancelled",
+            ),
         ],
     )
     def test_live_client_classifies_interaction_status_errors(
@@ -389,6 +403,10 @@ class TestVisionClients:
                     "API access blocked by organization policy"
                 ),
                 "permission_denied",
+            ),
+            (
+                type("CancelledError", (Exception,), {})("Operation was cancelled"),
+                "cancelled",
             ),
             (RuntimeError("unexpected internal server fault"), "api_error"),
         ],
@@ -996,6 +1014,498 @@ class TestExtractionRouter:
         assert len(outcome.instances) == 2
         assert outcome.manual_review_required is True
         assert any("contradict" in issue.lower() for issue in outcome.unresolved_issues)
+
+
+# ---------------------------------------------------------------------------
+# 4. Stage 3 Hardening: Timeouts, Deadline, Cancellation, Crop Priority & P0-1b
+# ---------------------------------------------------------------------------
+class TestStage3RouterAndConfigHardening:
+    def test_per_pass_timeouts_fallback_thinking_and_env_overrides(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        default_cfg = VisionConfig()
+        assert default_cfg.request_timeout_s == 45.0
+        assert default_cfg.fallback_thinking_level == "medium"
+        assert default_cfg.effective_timeout_for_pass("first_pass") == 45.0
+        assert default_cfg.effective_timeout_for_pass("neon_retry") == 90.0
+        assert default_cfg.effective_timeout_for_pass("targeted_crop") == 35.0
+
+        # Explicit custom request_timeout_s stays respected when per-pass overrides are unset
+        custom_cfg = VisionConfig(request_timeout_s=20.0)
+        assert custom_cfg.effective_timeout_for_pass("first_pass") == 20.0
+        assert custom_cfg.effective_timeout_for_pass("neon_retry") == 20.0
+        assert custom_cfg.effective_timeout_for_pass("targeted_crop") == 20.0
+
+        # Explicit env var overrides work cleanly
+        monkeypatch.setenv("STRIPLINT_FIRST_PASS_TIMEOUT_S", "30")
+        monkeypatch.setenv("STRIPLINT_FALLBACK_TIMEOUT_S", "110")
+        monkeypatch.setenv("STRIPLINT_CROP_TIMEOUT_S", "25")
+        monkeypatch.setenv("STRIPLINT_TOTAL_DEADLINE_S", "180")
+        monkeypatch.setenv("STRIPLINT_FALLBACK_THINKING_LEVEL", "low")
+        env_cfg = VisionConfig.from_env(load_dotenv_file=False)
+        assert env_cfg.effective_timeout_for_pass("first_pass") == 30.0
+        assert env_cfg.effective_timeout_for_pass("neon_retry") == 110.0
+        assert env_cfg.effective_timeout_for_pass("targeted_crop") == 25.0
+        assert env_cfg.total_extract_deadline_s == 180.0
+        assert env_cfg.fallback_thinking_level == "low"
+
+    def test_pass2_timeout_recovers_via_bounded_helium_crop_on_singleton_batch(self) -> None:
+        # Synthetic real-photo pattern: clean VISIBLE NAME + factory-cut PARTIAL NAME at index 0
+        # + sole creased PARTIAL BATCH at index 2.
+        # Pass 2 Neon times out -> Pass 3 MUST run on gemini-helium targeting BATCH (NOT NAME!).
+        p1_payload = RawExtractionPayload(
+            instances=[
+                RawDetectedInstance(
+                    type="NAME",
+                    raw="PRODX",
+                    observation_state="partial",
+                    box_2d=[10.0, 20.0, 120.0, 200.0],
+                    view_id="foil-1",
+                    issue="cut off at strip edge",
+                ),
+                RawDetectedInstance(
+                    type="NAME",
+                    raw="PRODX-500",
+                    observation_state="visible",
+                    box_2d=[200.0, 50.0, 320.0, 350.0],
+                    view_id="foil-1",
+                ),
+                RawDetectedInstance(
+                    type="BATCH",
+                    raw="B.NO.5S...2437",
+                    observation_state="partial",
+                    box_2d=[550.0, 620.0, 750.0, 880.0],
+                    view_id="foil-1",
+                    issue="foil crease obscures middle character",
+                ),
+                RawDetectedInstance(
+                    type="EXPIRY",
+                    raw="EXP.OCT.28",
+                    observation_state="visible",
+                    box_2d=[250.0, 620.0, 420.0, 880.0],
+                    view_id="foil-1",
+                ),
+            ],
+            repeat_counts={"NAME": 2, "BATCH": 1, "EXPIRY": 1},
+            issues=[],
+        )
+
+        def _crop_handler(call: Any) -> RawExtractionPayload:
+            assert call.pass_kind == "targeted_crop"
+            assert call.model_id == "gemini-helium"
+            assert call.thinking_level == "medium"
+            assert "BATCH" in call.prompt
+            return RawExtractionPayload(
+                instances=[
+                    RawDetectedInstance(
+                        type="BATCH",
+                        raw="B.NO.5SN2437",
+                        observation_state="visible",
+                        box_2d=[150.0, 150.0, 850.0, 850.0],
+                        view_id=call.view_id,
+                    )
+                ],
+                repeat_counts={"BATCH": 1},
+                issues=[],
+            )
+
+        fake = FakeGeminiVisionClient(
+            [
+                p1_payload,
+                ModelOperationalError("Neon timed out", kind="timeout"),
+                _crop_handler,
+            ]
+        )
+        router = ExtractionRouter(client=fake, config=VisionConfig())
+        outcome = router.run(
+            _make_test_png(400, 200),
+            "image/png",
+            _make_view_spec(width=400, height=200),
+            allow_fallback_neon=True,
+            enable_targeted_crop=True,
+        )
+
+        assert len(fake.calls) == 3
+        assert [c.model_id for c in fake.calls] == [
+            "gemini-helium",
+            "gemini-4-neon",
+            "gemini-helium",
+        ]
+        # Verify default per-pass timeouts passed to client (45s / 90s / 35s)
+        assert fake.calls[0].timeout_s == pytest.approx(45.0, abs=1.0)
+        assert fake.calls[1].timeout_s == pytest.approx(90.0, abs=1.0)
+        assert fake.calls[2].timeout_s == pytest.approx(35.0, abs=1.0)
+        assert outcome.fallback_triggered is True
+        assert outcome.targeted_crop_used is True
+        # Unsuccessful Pass 2 timeout call is still honestly recorded in outcome.calls!
+        assert len(outcome.calls) == 3
+        assert outcome.calls[1].status == "failed"
+        assert outcome.calls[1].error_kind == "timeout"
+
+        batch_inst = next(i for i in outcome.instances if i.type == FieldType.BATCH)
+        assert batch_inst.raw == "B.NO.5SN2437"
+        assert batch_inst.observation_state == ObservationState.VISIBLE
+        assert batch_inst.crop_ref is not None
+
+    def test_redundant_cut_edge_name_repeat_skips_neon_and_saves_crop_call(self) -> None:
+        p1_payload = RawExtractionPayload(
+            instances=[
+                RawDetectedInstance(
+                    type="NAME",
+                    raw="PRODX",
+                    observation_state="partial",
+                    box_2d=[10.0, 20.0, 120.0, 200.0],
+                    view_id="foil-1",
+                    issue="cut off at strip edge",
+                ),
+                RawDetectedInstance(
+                    type="NAME",
+                    raw="PRODX-500",
+                    observation_state="visible",
+                    box_2d=[200.0, 50.0, 320.0, 350.0],
+                    view_id="foil-1",
+                ),
+                RawDetectedInstance(
+                    type="STRENGTH",
+                    raw="500 mg",
+                    observation_state="visible",
+                    box_2d=[350.0, 50.0, 450.0, 250.0],
+                    view_id="foil-1",
+                ),
+                RawDetectedInstance(
+                    type="BATCH",
+                    raw="LOT 4821A",
+                    observation_state="visible",
+                    box_2d=[500.0, 50.0, 620.0, 320.0],
+                    view_id="foil-1",
+                ),
+                RawDetectedInstance(
+                    type="EXPIRY",
+                    raw="EXP 10/2027",
+                    observation_state="visible",
+                    box_2d=[660.0, 50.0, 780.0, 340.0],
+                    view_id="foil-1",
+                ),
+            ],
+            repeat_counts={"NAME": 2, "STRENGTH": 1, "BATCH": 1, "EXPIRY": 1},
+            issues=[],
+        )
+        fake = FakeGeminiVisionClient([p1_payload])
+        router = ExtractionRouter(client=fake)
+        outcome = router.run(
+            _make_test_png(400, 200),
+            "image/png",
+            _make_view_spec(width=400, height=200),
+            allow_fallback_neon=True,
+            enable_targeted_crop=True,
+        )
+
+        # Zero Neon calls AND zero wasted targeted crop calls!
+        assert len(fake.calls) == 1
+        assert outcome.fallback_triggered is False
+        assert outcome.targeted_crop_used is False
+        # Still honest about manual review because the partial occurrence remains unreviewed
+        assert outcome.manual_review_required is True
+
+    @pytest.mark.parametrize(
+        "kind", ["cancelled", "quota_exhausted", "permission_denied", "refusal"]
+    )
+    def test_pass2_non_timeout_errors_skip_targeted_crop(self, kind: OperationalErrorKind) -> None:
+        uncertain_p1 = RawExtractionPayload(
+            instances=[
+                RawDetectedInstance(
+                    type="BATCH",
+                    raw=None,
+                    observation_state="unreadable",
+                    box_2d=[500.0, 500.0, 700.0, 850.0],
+                    view_id="foil-1",
+                    issue="glare obscures batch",
+                ),
+            ],
+            repeat_counts={"BATCH": 1},
+            issues=[],
+        )
+        fake = FakeGeminiVisionClient(
+            [
+                uncertain_p1,
+                ModelOperationalError(f"Pass 2 {kind}", kind=kind),
+                _valid_payload("foil-1"),
+            ]
+        )
+        outcome = ExtractionRouter(client=fake).run(
+            _make_test_png(400, 200),
+            "image/png",
+            _make_view_spec(width=400, height=200),
+            allow_fallback_neon=True,
+            enable_targeted_crop=True,
+        )
+        assert len(fake.calls) == 2
+        assert outcome.targeted_crop_used is False
+        assert outcome.manual_review_required is True
+
+    def test_pass1_cancelled_never_retries_or_crops(self) -> None:
+        fake = FakeGeminiVisionClient(
+            [
+                ModelOperationalError("User cancelled request", kind="cancelled"),
+                _valid_payload("foil-1"),
+            ]
+        )
+        outcome = ExtractionRouter(client=fake).run(
+            _make_test_png(),
+            "image/png",
+            _make_view_spec(),
+            allow_fallback_neon=True,
+            enable_targeted_crop=True,
+        )
+        assert len(fake.calls) == 1
+        assert outcome.fallback_triggered is False
+        assert outcome.targeted_crop_used is False
+        assert outcome.manual_review_required is True
+        assert any("cancelled" in issue for issue in outcome.unresolved_issues)
+
+    def test_total_extract_deadline_exhaustion_skips_pass2_and_pass3(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import backend.vision.router as router_mod
+
+        # Simulate monotonic clock advancing past total_extract_deadline_s right after Pass 1
+        ticks = iter([100.0, 100.0, 260.0, 260.0])
+        monkeypatch.setattr(router_mod.time, "monotonic", lambda: next(ticks, 260.0))
+
+        fake = FakeGeminiVisionClient(["{broken json", _valid_payload("foil-1")])
+        cfg = VisionConfig(total_extract_deadline_s=150.0)
+        outcome = ExtractionRouter(client=fake, config=cfg).run(
+            _make_test_png(),
+            "image/png",
+            _make_view_spec(),
+            allow_fallback_neon=True,
+            enable_targeted_crop=True,
+        )
+
+        assert len(fake.calls) == 1
+        assert outcome.fallback_triggered is False
+        assert outcome.targeted_crop_used is False
+        assert outcome.manual_review_required is True
+        assert any("deadline" in issue.lower() for issue in outcome.unresolved_issues)
+
+    def test_multilingual_name_alias_keeps_manual_review_without_neon_fallback(self) -> None:
+        multilingual_payload = RawExtractionPayload(
+            instances=[
+                RawDetectedInstance(
+                    type="NAME",
+                    raw="VERTIRON®",
+                    observation_state="visible",
+                    box_2d=[100.0, 50.0, 220.0, 350.0],
+                    view_id="foil-1",
+                ),
+                RawDetectedInstance(
+                    type="NAME",
+                    raw="वर्टीरॉन®",
+                    observation_state="visible",
+                    box_2d=[100.0, 400.0, 220.0, 620.0],
+                    view_id="foil-1",
+                ),
+                RawDetectedInstance(
+                    type="STRENGTH",
+                    raw="25 mg",
+                    observation_state="visible",
+                    box_2d=[260.0, 50.0, 360.0, 240.0],
+                    view_id="foil-1",
+                ),
+                RawDetectedInstance(
+                    type="BATCH",
+                    raw="B.NO.AE0226001",
+                    observation_state="visible",
+                    box_2d=[480.0, 50.0, 600.0, 340.0],
+                    view_id="foil-1",
+                ),
+                RawDetectedInstance(
+                    type="EXPIRY",
+                    raw="EXP.DEC.28",
+                    observation_state="visible",
+                    box_2d=[640.0, 50.0, 760.0, 320.0],
+                    view_id="foil-1",
+                ),
+            ],
+            repeat_counts={"NAME": 2, "STRENGTH": 1, "BATCH": 1, "EXPIRY": 1},
+            issues=[],
+        )
+        fake = FakeGeminiVisionClient([multilingual_payload])
+        outcome = ExtractionRouter(client=fake).run(
+            _make_test_png(),
+            "image/png",
+            _make_view_spec(),
+            allow_fallback_neon=True,
+            enable_targeted_crop=True,
+        )
+
+        # Multilingual alias is non-blocking -> 0 Neon retries, 0 crops, manual_review_required=True
+        assert len(fake.calls) == 1
+        assert outcome.fallback_triggered is False
+        assert outcome.targeted_crop_used is False
+        assert outcome.manual_review_required is True
+        assert any("multilingual_name_alias_review" in issue for issue in outcome.unresolved_issues)
+
+    def test_c2_post_crop_multilingual_name_alias_keeps_manual_review(self) -> None:
+        # Pass 1: clean VISIBLE Latin NAME + unreadable glare NAME -> Pass 3 crop resolves
+        # unreadable NAME to Devanagari script. Must NOT auto-approve (manual_review_required=True)!
+        p1_payload = RawExtractionPayload(
+            instances=[
+                RawDetectedInstance(
+                    type="NAME",
+                    raw="VERTIRON®",
+                    observation_state="visible",
+                    box_2d=[100.0, 50.0, 220.0, 350.0],
+                    view_id="foil-1",
+                ),
+                RawDetectedInstance(
+                    type="NAME",
+                    raw=None,
+                    observation_state="unreadable",
+                    box_2d=[100.0, 550.0, 220.0, 820.0],
+                    view_id="foil-1",
+                    issue="glare obscures text",
+                ),
+            ],
+            repeat_counts={"NAME": 2},
+            issues=[],
+        )
+
+        def _crop_devanagari(call: Any) -> RawExtractionPayload:
+            return RawExtractionPayload(
+                instances=[
+                    RawDetectedInstance(
+                        type="NAME",
+                        raw="वर्टीरॉन®",
+                        observation_state="visible",
+                        box_2d=[150.0, 150.0, 850.0, 850.0],
+                        view_id=call.view_id,
+                    )
+                ],
+                repeat_counts={"NAME": 1},
+                issues=[],
+            )
+
+        fake = FakeGeminiVisionClient([p1_payload, _crop_devanagari])
+        outcome = ExtractionRouter(client=fake).run(
+            _make_test_png(400, 200),
+            "image/png",
+            _make_view_spec(width=400, height=200),
+            allow_fallback_neon=False,
+            enable_targeted_crop=True,
+        )
+
+        assert outcome.targeted_crop_used is True
+        assert outcome.manual_review_required is True
+        assert any("multilingual_name_alias_review" in issue for issue in outcome.unresolved_issues)
+
+    def test_r2_cut_off_and_shadowed_redundant_name_skips_crop_while_sole_glare_batch_crops(
+        self,
+    ) -> None:
+        # Case A: redundant NAME repeat whose issue mentions BOTH "cut off" and "shadowed"
+        # must rank rec=2 (physically cut off) and SKIP the wasted crop call!
+        cut_and_shadow_p1 = RawExtractionPayload(
+            instances=[
+                RawDetectedInstance(
+                    type="NAME",
+                    raw="PRODX-650",
+                    observation_state="visible",
+                    box_2d=[100.0, 50.0, 220.0, 350.0],
+                    view_id="foil-1",
+                ),
+                RawDetectedInstance(
+                    type="NAME",
+                    raw=None,
+                    observation_state="unreadable",
+                    box_2d=[820.0, 750.0, 960.0, 920.0],
+                    view_id="foil-1",
+                    issue="Bottom edge cut off and darkened/shadowed",
+                ),
+                RawDetectedInstance(
+                    type="STRENGTH",
+                    raw="650 mg",
+                    observation_state="visible",
+                    box_2d=[260.0, 50.0, 360.0, 250.0],
+                    view_id="foil-1",
+                ),
+                RawDetectedInstance(
+                    type="BATCH",
+                    raw="B.No. DOBS4511",
+                    observation_state="visible",
+                    box_2d=[480.0, 50.0, 600.0, 340.0],
+                    view_id="foil-1",
+                ),
+                RawDetectedInstance(
+                    type="EXPIRY",
+                    raw="EXP. MAY.2030",
+                    observation_state="visible",
+                    box_2d=[640.0, 50.0, 760.0, 340.0],
+                    view_id="foil-1",
+                ),
+            ],
+            repeat_counts={"NAME": 2, "STRENGTH": 1, "BATCH": 1, "EXPIRY": 1},
+            issues=[],
+        )
+        fake_a = FakeGeminiVisionClient([cut_and_shadow_p1])
+        outcome_a = ExtractionRouter(client=fake_a).run(
+            _make_test_png(400, 200),
+            "image/png",
+            _make_view_spec(width=400, height=200),
+            allow_fallback_neon=True,
+            enable_targeted_crop=True,
+        )
+        assert len(fake_a.calls) == 1
+        assert outcome_a.targeted_crop_used is False
+
+        # Case B: pure glare/crease on sole BATCH still triggers crop cleanly
+        sole_glare_batch = RawExtractionPayload(
+            instances=[
+                RawDetectedInstance(
+                    type="NAME",
+                    raw="PRODX-650",
+                    observation_state="visible",
+                    box_2d=[100.0, 50.0, 220.0, 350.0],
+                    view_id="foil-1",
+                ),
+                RawDetectedInstance(
+                    type="BATCH",
+                    raw=None,
+                    observation_state="unreadable",
+                    box_2d=[480.0, 500.0, 650.0, 820.0],
+                    view_id="foil-1",
+                    issue="specular glare and foil crease obscure batch",
+                ),
+            ],
+            repeat_counts={"NAME": 1, "BATCH": 1},
+            issues=[],
+        )
+        fake_b = FakeGeminiVisionClient(
+            [
+                sole_glare_batch,
+                lambda call: RawExtractionPayload(
+                    instances=[
+                        RawDetectedInstance(
+                            type="BATCH",
+                            raw="B.No. DOBS4511",
+                            observation_state="visible",
+                            box_2d=[150.0, 150.0, 850.0, 850.0],
+                            view_id=call.view_id,
+                        )
+                    ],
+                    repeat_counts={"BATCH": 1},
+                    issues=[],
+                ),
+            ]
+        )
+        outcome_b = ExtractionRouter(client=fake_b).run(
+            _make_test_png(400, 200),
+            "image/png",
+            _make_view_spec(width=400, height=200),
+            allow_fallback_neon=False,
+            enable_targeted_crop=True,
+        )
+        assert len(fake_b.calls) == 2
+        assert outcome_b.targeted_crop_used is True
 
     def test_targeted_crop_rejects_prompt_injected_or_invalid_crop_and_preserves_metadata(
         self,

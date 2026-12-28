@@ -5,14 +5,17 @@ from __future__ import annotations
 import pytest
 
 from backend.vision.evaluation import (
+    _normalize_unicode_for_eval,
     _run_cli,
     aggregate_eval_report,
     evaluate_dual_localization,
+    evaluate_real_photo_predictions,
     evaluate_router_outcome,
     evaluate_sample,
     match_detections_one_to_one,
 )
 from backend.vision.types import (
+    RealPhotoRefOccurrence,
     RouterOutcome,
     SyntheticOccurrenceGT,
     SyntheticStripManifest,
@@ -566,3 +569,351 @@ def test_cli_warns_on_overlapping_custom_designs(tmp_path) -> None:
     assert rc == 0
     data = json.loads(out_path.read_text(encoding="utf-8"))
     assert any("overlap" in note.lower() for note in data["helium_only"]["notes"])
+
+
+# ---------------------------------------------------------------------------
+# Section 10 — Real-World Evaluation Correctness
+# ---------------------------------------------------------------------------
+def _make_real_ref(
+    occ_id: str,
+    field_type: str,
+    expected_raw: str | None,
+    *,
+    is_required: bool = True,
+    visibility: str = "clear",
+    status: str = "human_verified",
+    human_confirmation_needed: bool = False,
+    polygon_px: Polygon2D | None = None,
+    approximate_only: bool = False,
+    interference: str | None = None,
+) -> RealPhotoRefOccurrence:
+    return RealPhotoRefOccurrence(
+        occurrence_id=occ_id,
+        field_type=field_type,
+        expected_raw=expected_raw,
+        is_required=is_required,
+        visibility=visibility,  # type: ignore[arg-type]
+        status=status,  # type: ignore[arg-type]
+        human_confirmation_needed=human_confirmation_needed,
+        polygon_px=polygon_px,
+        approximate_only=approximate_only,
+        interference=interference,
+    )
+
+
+def test_real_photo_unconfirmed_ai_refs_suppress_formal_metrics() -> None:
+    refs = [
+        _make_real_ref(
+            "r1",
+            "NAME",
+            "ALPHA",
+            status="ai_candidate_unconfirmed",
+            human_confirmation_needed=True,
+            polygon_px=_poly(0, 0, 100, 20),
+            approximate_only=False,
+        ),
+        _make_real_ref(
+            "r2",
+            "BATCH",
+            None,
+            visibility="unreadable",
+            status="ai_candidate_unconfirmed",
+            human_confirmation_needed=True,
+            polygon_px=_poly(0, 30, 100, 50),
+            approximate_only=False,
+            interference="crease",
+        ),
+    ]
+    preds = [_pred("p1", FieldType.NAME, "ALPHA", 0, 0, 100, 20)]
+    rep = evaluate_real_photo_predictions("real-01", refs, preds)
+
+    assert rep.reference_status == "ai_candidate_unconfirmed"
+    assert rep.formal_metrics_allowed is False
+    assert rep.precision is None
+    assert rep.recall is None
+    assert rep.f1 is None
+    assert rep.strict_exact_accuracy is None
+    assert rep.unicode_normalized_accuracy is None
+    assert rep.mean_iou is None
+    assert rep.required_gt_count == 2
+    assert rep.readable_gt_count == 1
+    assert rep.unreadable_or_partial_gt_count == 1
+    assert any("r1" in item for item in rep.human_review_checklist)
+    assert any("r2" in item for item in rep.human_review_checklist)
+
+
+def test_real_photo_mixed_refs_suppress_formal_metrics() -> None:
+    refs = [
+        _make_real_ref(
+            "r1", "NAME", "ALPHA", status="human_verified", polygon_px=_poly(0, 0, 100, 20)
+        ),
+        _make_real_ref(
+            "r2",
+            "STRENGTH",
+            "500 mg",
+            status="ai_candidate_unconfirmed",
+            human_confirmation_needed=True,
+            polygon_px=_poly(0, 30, 100, 50),
+        ),
+    ]
+    preds = [
+        _pred("p1", FieldType.NAME, "ALPHA", 0, 0, 100, 20),
+        _pred("p2", FieldType.STRENGTH, "500 mg", 0, 30, 100, 50),
+    ]
+    rep = evaluate_real_photo_predictions("real-mix", refs, preds)
+    assert rep.reference_status == "mixed"
+    assert rep.formal_metrics_allowed is False
+    assert rep.precision is None
+    assert rep.f1 is None
+    assert rep.strict_exact_accuracy is None
+    assert rep.unicode_normalized_accuracy is None
+
+
+def test_real_photo_human_verified_exact_polygons_strict_vs_normalized() -> None:
+    refs = [
+        _make_real_ref(
+            "r-name",
+            "NAME",
+            "BrandX® 500",
+            status="human_verified",
+            polygon_px=_poly(0, 0, 100, 20),
+            approximate_only=False,
+        ),
+        _make_real_ref(
+            "r-str",
+            "STRENGTH",
+            "650 mg",
+            status="human_verified",
+            polygon_px=_poly(0, 30, 100, 50),
+            approximate_only=False,
+        ),
+        _make_real_ref(
+            "r-dev",
+            "NAME",
+            "क\u200dख",
+            status="human_verified",
+            polygon_px=_poly(0, 60, 100, 80),
+            approximate_only=False,
+        ),
+        _make_real_ref(
+            "r-dist",
+            "OTHER_DISTRACTOR",
+            "MRP 100",
+            is_required=False,
+            status="human_verified",
+            polygon_px=_poly(0, 90, 100, 110),
+            approximate_only=False,
+        ),
+    ]
+    preds = [
+        # Trademark + space vs hyphen: strict fails, normalized preserves '-' so differs cleanly
+        _pred("p1", FieldType.NAME, "BrandX-500", 0, 0, 100, 20),
+        # Trailing period difference: strict fails, normalized passes
+        _pred("p2", FieldType.STRENGTH, "650 mg.", 0, 30, 100, 50),
+        # ZWJ invisible joiner difference: strict fails, normalized passes
+        _pred("p3", FieldType.NAME, "कख", 0, 60, 100, 80),
+    ]
+    rep = evaluate_real_photo_predictions("real-02", refs, preds, manual_review_required=False)
+    assert rep.reference_status == "human_verified"
+    assert rep.formal_metrics_allowed is True
+    assert rep.localization_status == "polygon_iou"
+    assert rep.required_gt_count == 3  # distractor excluded
+    assert rep.matched_count == 3
+    assert rep.precision == pytest.approx(1.0)
+    assert rep.recall == pytest.approx(1.0)
+    assert rep.f1 == pytest.approx(1.0)
+    assert rep.mean_iou == pytest.approx(1.0)
+    assert rep.strict_exact_accuracy == pytest.approx(0.0)
+    assert rep.unicode_normalized_accuracy == pytest.approx(2.0 / 3.0)
+    assert rep.manual_review_required is False
+    assert rep.incorrect_accepted_count == 3
+
+
+def test_real_photo_unicode_trademark_and_trailing_period_normalized() -> None:
+    refs = [
+        _make_real_ref(
+            "r1",
+            "NAME",
+            "Nova™  100",
+            status="human_verified",
+            polygon_px=_poly(0, 0, 100, 20),
+        ),
+        _make_real_ref(
+            "r2",
+            "STRENGTH",
+            "100 mg",
+            status="human_verified",
+            polygon_px=_poly(0, 30, 100, 50),
+        ),
+    ]
+    preds = [
+        _pred("p1", FieldType.NAME, "Nova 100", 0, 0, 100, 20),
+        _pred("p2", FieldType.STRENGTH, "100 mg.", 0, 30, 100, 50),
+    ]
+    rep = evaluate_real_photo_predictions("real-norm", refs, preds)
+    assert rep.strict_exact_accuracy == pytest.approx(0.0)
+    assert rep.unicode_normalized_accuracy == pytest.approx(1.0)
+
+
+def test_real_photo_nullable_unreadable_and_honest_abstention() -> None:
+    refs = [
+        _make_real_ref(
+            "r-batch",
+            "BATCH",
+            None,
+            visibility="unreadable",
+            status="human_verified",
+            polygon_px=_poly(0, 0, 100, 20),
+            interference="glare",
+        ),
+        _make_real_ref(
+            "r-exp",
+            "EXPIRY",
+            "EXP 04/2028",
+            visibility="partial",
+            status="human_verified",
+            polygon_px=_poly(0, 30, 100, 50),
+            interference="crease",
+        ),
+    ]
+    preds = [
+        _pred("p-batch", FieldType.BATCH, None, 0, 0, 100, 20, obs=ObservationState.UNREADABLE),
+        _pred(
+            "p-exp", FieldType.EXPIRY, "EXP 04/202", 0, 30, 100, 50, obs=ObservationState.PARTIAL
+        ),
+    ]
+    rep = evaluate_real_photo_predictions("real-abs", refs, preds)
+    assert rep.formal_metrics_allowed is True
+    assert rep.readable_gt_count == 0
+    assert rep.unreadable_or_partial_gt_count == 2
+    assert rep.strict_exact_accuracy is None
+    assert rep.unicode_normalized_accuracy is None
+    assert rep.abstained_pred_count == 2
+    assert rep.incorrect_accepted_count == 0
+    assert rep.matched_count == 2
+    assert len(rep.human_review_checklist) == 2
+
+
+def test_real_photo_approximate_only_suppresses_fake_iou() -> None:
+    refs = [
+        _make_real_ref(
+            "r1",
+            "NAME",
+            "ACME",
+            status="human_verified",
+            polygon_px=_poly(0, 0, 100, 20),
+            approximate_only=True,
+        ),
+        _make_real_ref(
+            "r2",
+            "STRENGTH",
+            "250 mg",
+            status="human_verified",
+            polygon_px=None,
+            approximate_only=False,
+        ),
+    ]
+    preds = [
+        _pred("p1", FieldType.NAME, "ACME", 400, 400, 500, 420),
+        _pred("p2", FieldType.STRENGTH, "250 mg", 400, 430, 500, 450),
+    ]
+    rep = evaluate_real_photo_predictions("real-approx", refs, preds)
+    assert rep.formal_metrics_allowed is True
+    assert rep.localization_status == "unavailable_approximate_only"
+    assert rep.mean_iou is None
+    assert rep.matched_count == 2
+    assert rep.strict_exact_accuracy == pytest.approx(1.0)
+    assert rep.unicode_normalized_accuracy == pytest.approx(1.0)
+
+
+def test_real_photo_duplicates_fp_missed_and_incorrect_accepted() -> None:
+    refs = [
+        _make_real_ref(
+            "r1", "NAME", "ALPHA", status="human_verified", polygon_px=_poly(0, 0, 100, 20)
+        ),
+        _make_real_ref(
+            "r2", "STRENGTH", "500 mg", status="human_verified", polygon_px=_poly(0, 30, 100, 50)
+        ),
+        _make_real_ref(
+            "r3", "BATCH", "LOT123", status="human_verified", polygon_px=_poly(0, 60, 100, 80)
+        ),
+    ]
+    preds = [
+        # Correct match for NAME
+        _pred("p1", FieldType.NAME, "ALPHA", 0, 0, 100, 20),
+        # Duplicate overlapping NAME -> unmatched FP
+        _pred("p2", FieldType.NAME, "ALPHA", 2, 0, 98, 20),
+        # Wrong text at exact STRENGTH box -> matched, incorrect_accepted_count += 1
+        _pred("p3", FieldType.STRENGTH, "250 mg", 0, 30, 100, 50),
+        # Extra unmatched EXPIRY -> false positive
+        _pred("p4", FieldType.EXPIRY, "EXP 01/2029", 0, 90, 100, 110),
+        # BATCH r3 missed completely
+    ]
+    rep = evaluate_real_photo_predictions("real-err", refs, preds)
+    assert rep.matched_count == 2
+    assert rep.missed_gt_count == 1
+    assert rep.false_positive_count == 2
+    assert rep.incorrect_accepted_count == 1
+    assert rep.precision == pytest.approx(2.0 / 4.0)
+    assert rep.recall == pytest.approx(2.0 / 3.0)
+    assert rep.strict_exact_accuracy == pytest.approx(1.0 / 3.0)
+    assert rep.unicode_normalized_accuracy == pytest.approx(1.0 / 3.0)
+
+
+def test_real_photo_empty_references_suppress_formal_metrics() -> None:
+    # Empty references with empty predictions AND with non-empty predictions must BOTH
+    # refuse formal_metrics_allowed=True and emit None for every formal metric.
+    for preds in ([], [_pred("p1", FieldType.NAME, "ALPHA", 0, 0, 100, 20)]):
+        rep = evaluate_real_photo_predictions("real-empty", [], preds)
+        assert rep.required_gt_count == 0
+        assert rep.reference_status == "ai_candidate_unconfirmed"
+        assert rep.formal_metrics_allowed is False
+        assert rep.precision is None
+        assert rep.recall is None
+        assert rep.f1 is None
+        assert rep.strict_exact_accuracy is None
+        assert rep.unicode_normalized_accuracy is None
+        assert rep.mean_iou is None
+        assert any("no_required_references_supplied" in n for n in rep.notes)
+
+
+def test_real_photo_distractor_only_references_suppress_formal_metrics() -> None:
+    refs = [
+        _make_real_ref(
+            "d1",
+            "OTHER_DISTRACTOR",
+            "MRP 100",
+            is_required=False,
+            status="human_verified",
+            polygon_px=_poly(0, 0, 100, 20),
+        )
+    ]
+    rep = evaluate_real_photo_predictions("real-dist-only", refs, [])
+    assert rep.required_gt_count == 0
+    assert rep.reference_status == "ai_candidate_unconfirmed"
+    assert rep.formal_metrics_allowed is False
+    assert rep.precision is None
+    assert rep.recall is None
+    assert rep.f1 is None
+
+
+def test_unicode_normalizer_preserves_superscripts_subscripts_and_fractions() -> None:
+    assert _normalize_unicode_for_eval("10³ IU") != _normalize_unicode_for_eval("103 IU")
+    assert _normalize_unicode_for_eval("10³ IU") == "10^3 iu"
+    assert _normalize_unicode_for_eval("H₂O") != _normalize_unicode_for_eval("H2O")
+    assert _normalize_unicode_for_eval("H₂O") == "h_2o"
+    assert _normalize_unicode_for_eval("5½ mg") != _normalize_unicode_for_eval("51/2 mg")
+    assert _normalize_unicode_for_eval("5½ mg") == "5 1/2 mg"
+    assert _normalize_unicode_for_eval("¼ tablet") == "1/4 tablet"
+    assert _normalize_unicode_for_eval("¾ mL") == "3/4 ml"
+    # Verify inside evaluate_real_photo_predictions too
+    refs = [
+        _make_real_ref(
+            "r1", "STRENGTH", "10³ IU", status="human_verified", polygon_px=_poly(0, 0, 100, 20)
+        )
+    ]
+    preds = [_pred("p1", FieldType.STRENGTH, "103 IU", 0, 0, 100, 20)]
+    rep = evaluate_real_photo_predictions("real-sup", refs, preds)
+    assert rep.strict_exact_accuracy == pytest.approx(0.0)
+    assert rep.unicode_normalized_accuracy == pytest.approx(0.0)
+    assert rep.incorrect_accepted_count == 1

@@ -269,6 +269,7 @@ def resolve_events_for_visual_test(
                     role=role,
                     clearance_um=clearance_um,
                     position_uncertainty_mm=ctx.position_uncertainty_mm,
+                    geometry_unit=geometry.unit,
                     mandatory_prefixes=ctx.mandatory_prefixes,
                     require_paired_name_strength=ctx.require_paired_name_strength,
                 )

@@ -13,17 +13,30 @@ from __future__ import annotations
 
 import io
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from typing import Any
 
 import cv2
 import numpy as np
 from PIL import Image, UnidentifiedImageError
 from pydantic import ValidationError
 from shapely.geometry import Polygon as ShapelyPolygon
+from shapely.ops import unary_union
 
 from backend.vision.errors import CoordinateMappingError, RectificationError
 from backend.vision.types import ImageMimeType, RectificationResult, ViewTransformSpec
-from shared.schemas.geometry import Box2D, Point2D, Polygon2D, Transform2D
+from shared.schemas.enums import ReviewState
+from shared.schemas.geometry import (
+    Box2D,
+    CellGeometry,
+    GridShape,
+    Point2D,
+    Polygon2D,
+    SeamPolyline,
+    StripGeometry,
+    Transform2D,
+)
+from shared.schemas.models import Instance, SourceRevision
 
 _MIN_PROJECTIVE_W = 1e-12
 _MIN_CORNER_SEPARATION_PX = 1e-3
@@ -597,3 +610,205 @@ def polygon_iou(poly_a: Polygon2D, poly_b: Polygon2D) -> float:
         return 0.0
 
     return float(max(0.0, min(1.0, inter_area / union_area)))
+
+
+def _validate_polygon_in_revision_bounds(
+    polygon: Polygon2D,
+    revision: SourceRevision,
+    *,
+    label: str,
+    tol: float = 1e-3,
+) -> ShapelyPolygon:
+    """Validate finiteness, Shapely validity/simplicity, positive area, and revision bounds."""
+    coords = [(float(p.x), float(p.y)) for p in polygon.points]
+    for x, y in coords:
+        if not (math.isfinite(x) and math.isfinite(y)):
+            raise CoordinateMappingError(f"{label} contains non-finite coordinates")
+        if x < -tol or y < -tol or x > revision.width + tol or y > revision.height + tol:
+            raise CoordinateMappingError(
+                f"{label} coordinate ({x:.4g}, {y:.4g}) lies outside revision bounds "
+                f"[0, {revision.width:.4g}] x [0, {revision.height:.4g}] ({revision.unit})"
+            )
+
+    sp = ShapelyPolygon(coords)
+    if not sp.is_valid or not sp.is_simple or not math.isfinite(sp.area) or sp.area <= 1e-9:
+        raise CoordinateMappingError(
+            f"{label} must be a valid, simple polygon with strictly positive area"
+        )
+    return sp
+
+
+def build_reviewer_strip_geometry(
+    revision: SourceRevision,
+    cells: Sequence[CellGeometry],
+    *,
+    geometry_id: str,
+    neighbor_pairs: Sequence[tuple[str, str]] | None = None,
+    seam_polylines: Sequence[SeamPolyline] | None = None,
+    oriented_outline: Polygon2D | None = None,
+    grid_shape: GridShape | None = None,
+    path_policy: str = "unrestricted_shared_edge",
+    default_loss_band: float = 0.0,
+    pre_existing_edges: Sequence[str] | None = None,
+    bounds_tolerance: float = 1e-3,
+) -> StripGeometry:
+    """Build a frozen ``StripGeometry`` from reviewer-supplied pocket/cell polygons.
+
+    Supports arbitrary regular (e.g. 15-pocket, 25-pocket) and irregular
+    (e.g. 2-1-2 quincunx) layouts with zero hardcoded grid dimensions. Enforces
+    ``unit == revision.unit`` so uncalibrated ``px``/``normalized`` photo audits
+    are never silently promoted to physical ``mm`` units.
+    """
+    if not isinstance(geometry_id, str) or not geometry_id.strip():
+        raise CoordinateMappingError("geometry_id must be a non-empty string")
+    if not cells:
+        raise CoordinateMappingError("cells must contain at least one CellGeometry")
+    if not (math.isfinite(default_loss_band) and default_loss_band >= 0.0):
+        raise CoordinateMappingError("default_loss_band must be finite and >= 0.0")
+    if not (math.isfinite(bounds_tolerance) and bounds_tolerance >= 0.0):
+        raise CoordinateMappingError("bounds_tolerance must be finite and >= 0.0")
+
+    seen_ids: set[str] = set()
+    cell_polys: list[ShapelyPolygon] = []
+    for cell in cells:
+        if cell.cell_id in seen_ids:
+            raise CoordinateMappingError(f"Duplicate cell_id in reviewer cells: {cell.cell_id!r}")
+        seen_ids.add(cell.cell_id)
+        sp = _validate_polygon_in_revision_bounds(
+            cell.polygon,
+            revision,
+            label=f"cell {cell.cell_id!r} polygon",
+            tol=bounds_tolerance,
+        )
+        if cell.pocket_keep_out is not None:
+            _validate_polygon_in_revision_bounds(
+                cell.pocket_keep_out,
+                revision,
+                label=f"cell {cell.cell_id!r} pocket_keep_out",
+                tol=bounds_tolerance,
+            )
+        cell_polys.append(sp)
+
+    if oriented_outline is not None:
+        _validate_polygon_in_revision_bounds(
+            oriented_outline,
+            revision,
+            label="oriented_outline",
+            tol=bounds_tolerance,
+        )
+        resolved_outline = oriented_outline
+    else:
+        merged = unary_union(cell_polys)
+        outline_geom = merged if merged.geom_type == "Polygon" else merged.convex_hull
+        if outline_geom.geom_type != "Polygon" or not outline_geom.is_valid:
+            raise CoordinateMappingError("Could not derive a valid oriented_outline from cells")
+        ring = list(outline_geom.exterior.coords)[:-1]
+        resolved_outline = Polygon2D(points=[Point2D(x=float(x), y=float(y)) for x, y in ring])
+
+    try:
+        return StripGeometry(
+            geometry_id=geometry_id.strip(),
+            unit=revision.unit,
+            oriented_outline=resolved_outline,
+            grid_shape=grid_shape,
+            cells=list(cells),
+            neighbor_pairs=list(neighbor_pairs) if neighbor_pairs is not None else [],
+            seam_polylines=list(seam_polylines) if seam_polylines is not None else [],
+            path_policy=path_policy,
+            default_loss_band=default_loss_band,
+            pre_existing_edges=list(pre_existing_edges) if pre_existing_edges is not None else [],
+        )
+    except (ValidationError, ValueError) as exc:
+        raise CoordinateMappingError(f"Invalid reviewer StripGeometry: {exc}") from exc
+
+
+_ALLOWED_REVIEWER_EDIT_KEYS: frozenset[str] = frozenset(
+    {
+        "polygon",
+        "raw_box_2d",
+        "raw",
+        "approved_value_ref",
+        "semantic_group",
+        "review_state",
+        "layer",
+        "observation_state",
+        "permission",
+        "issue",
+        "reason",
+        "cell_hint",
+    }
+)
+
+
+def apply_reviewer_instance_edits(
+    revision: SourceRevision,
+    instances: Sequence[Instance],
+    edits: Mapping[str, Mapping[str, Any]],
+    *,
+    reviewer: str,
+    notes: str | None = None,
+    bounds_tolerance: float = 1e-3,
+) -> tuple[SourceRevision, list[Instance]]:
+    """Apply reviewer corrections to instances and derive an immutable child ``SourceRevision``.
+
+    Validates edited polygons within ``revision`` bounds (never silently
+    clipping), clears stale ``raw_box_2d`` when a polygon is moved without an
+    explicit replacement box, and strictly preserves ``original_raw``.
+    """
+    if not isinstance(reviewer, str) or not reviewer.strip():
+        raise CoordinateMappingError("reviewer must be a non-empty string")
+    if not edits:
+        raise CoordinateMappingError("edits must contain at least one instance update")
+
+    known_ids = {inst.instance_id for inst in instances}
+    for target_id in edits:
+        if target_id not in known_ids:
+            raise CoordinateMappingError(f"Unknown instance_id in reviewer edits: {target_id!r}")
+
+    updated: list[Instance] = []
+    for inst in instances:
+        patch = edits.get(inst.instance_id)
+        if patch is None:
+            updated.append(inst)
+            continue
+
+        disallowed = set(patch.keys()) - _ALLOWED_REVIEWER_EDIT_KEYS
+        if disallowed:
+            raise CoordinateMappingError(
+                f"Disallowed edit fields for {inst.instance_id!r}: {sorted(disallowed)}"
+            )
+
+        updates: dict[str, Any] = dict(patch)
+        # Strictly preserve original_raw across reviewer edits.
+        updates["original_raw"] = inst.original_raw if inst.original_raw is not None else inst.raw
+
+        if "polygon" in updates:
+            poly_val = updates["polygon"]
+            if not isinstance(poly_val, Polygon2D):
+                raise CoordinateMappingError(
+                    f"Edited polygon for {inst.instance_id!r} must be a Polygon2D"
+                )
+            _validate_polygon_in_revision_bounds(
+                poly_val,
+                revision,
+                label=f"edited instance {inst.instance_id!r} polygon",
+                tol=bounds_tolerance,
+            )
+            if "raw_box_2d" not in patch:
+                updates["raw_box_2d"] = None
+
+        if "raw" in patch and "review_state" not in patch:
+            updates["review_state"] = ReviewState.EDITED
+
+        try:
+            updated.append(inst.model_copy(update=updates))
+        except (ValidationError, ValueError) as exc:
+            raise CoordinateMappingError(
+                f"Invalid reviewer edit for {inst.instance_id!r}: {exc}"
+            ) from exc
+
+    derive_kwargs: dict[str, object] = {"reviewer": reviewer.strip()}
+    if notes is not None:
+        derive_kwargs["notes"] = notes
+    child_revision = revision.derive(**derive_kwargs)
+    return child_revision, updated

@@ -13,6 +13,8 @@ from PIL import Image
 from backend.vision.errors import CoordinateMappingError, RectificationError
 from backend.vision.geometry import (
     apply_homography,
+    apply_reviewer_instance_edits,
+    build_reviewer_strip_geometry,
     compose_transforms,
     invert_transform,
     map_box2d_to_rectified_polygon,
@@ -21,7 +23,16 @@ from backend.vision.geometry import (
     verify_transform_round_trip,
 )
 from backend.vision.types import ViewTransformSpec
-from shared.schemas.geometry import Box2D, Point2D, Polygon2D, Transform2D
+from shared.schemas.enums import (
+    EvidenceLevel,
+    FieldType,
+    LayerType,
+    ObservationState,
+    PlacementPermission,
+    ReviewState,
+)
+from shared.schemas.geometry import Box2D, CellGeometry, Point2D, Polygon2D, Transform2D
+from shared.schemas.models import Instance, SourceRevision
 
 
 def _make_png_bytes(width: int = 400, height: int = 200) -> bytes:
@@ -562,3 +573,165 @@ class TestPolygonIoU:
         )
         with pytest.raises(CoordinateMappingError):
             polygon_iou(bowtie, valid)
+
+
+def _rect_poly(x0: float, y0: float, x1: float, y1: float) -> Polygon2D:
+    return Polygon2D(
+        points=[
+            Point2D(x=x0, y=y0),
+            Point2D(x=x1, y=y0),
+            Point2D(x=x1, y=y1),
+            Point2D(x=x0, y=y1),
+        ]
+    )
+
+
+def _make_photo_revision(width: float = 900.0, height: float = 1600.0) -> SourceRevision:
+    return SourceRevision(
+        revision_id="rev-photo-001",
+        design_id="design-photo-001",
+        product_id="prod-photo-001",
+        source_permission="authorized_test",
+        artifact_digest="a" * 64,
+        side="foil_back",
+        width=width,
+        height=height,
+        unit="px",
+        scale_evidence="uncalibrated_rectified_pixels",
+        evidence_level=EvidenceLevel.PHOTO_AUDIT,
+        reviewer="striplint_vision",
+    )
+
+
+class TestReviewerAssistedGeometry:
+    def test_builds_15_pocket_and_25_pocket_regular_px_geometries_without_promoting_units(
+        self,
+    ) -> None:
+        # 15-pocket (5x3) pixel-space photo revision
+        rev15 = _make_photo_revision(width=900.0, height=1500.0)
+        cells15 = [
+            CellGeometry(
+                cell_id=f"R{r + 1}C{c + 1}",
+                row=r,
+                col=c,
+                polygon=_rect_poly(c * 300.0, r * 300.0, (c + 1) * 300.0, (r + 1) * 300.0),
+            )
+            for r in range(5)
+            for c in range(3)
+        ]
+        geom15 = build_reviewer_strip_geometry(rev15, cells15, geometry_id="geom-15-px")
+        assert geom15.unit == "px"  # Never silently promotes px -> mm
+        assert len(geom15.cells) == 15
+        assert geom15.grid_shape is None
+
+        # 25-pocket (5x5) pixel-space photo revision
+        rev25 = _make_photo_revision(width=1000.0, height=1000.0)
+        cells25 = [
+            CellGeometry(
+                cell_id=f"P{r * 5 + c + 1:02d}",
+                row=r,
+                col=c,
+                polygon=_rect_poly(c * 200.0, r * 200.0, (c + 1) * 200.0, (r + 1) * 200.0),
+            )
+            for r in range(5)
+            for c in range(5)
+        ]
+        geom25 = build_reviewer_strip_geometry(rev25, cells25, geometry_id="geom-25-px")
+        assert geom25.unit == "px"
+        assert len(geom25.cells) == 25
+
+    def test_builds_irregular_2_1_2_quincunx_geometry_and_rejects_oob_or_invalid_cells(
+        self,
+    ) -> None:
+        rev = _make_photo_revision(width=600.0, height=900.0)
+        # Irregular 2-1-2 quincunx (5 non-grid abutting foil regions covering 600x900)
+        cells_q = [
+            CellGeometry(cell_id="Q_TL", polygon=_rect_poly(0.0, 0.0, 300.0, 300.0)),
+            CellGeometry(cell_id="Q_TR", polygon=_rect_poly(300.0, 0.0, 600.0, 300.0)),
+            CellGeometry(cell_id="Q_MID", polygon=_rect_poly(0.0, 300.0, 600.0, 600.0)),
+            CellGeometry(cell_id="Q_BL", polygon=_rect_poly(0.0, 600.0, 300.0, 900.0)),
+            CellGeometry(cell_id="Q_BR", polygon=_rect_poly(300.0, 600.0, 600.0, 900.0)),
+        ]
+        geom_q = build_reviewer_strip_geometry(rev, cells_q, geometry_id="geom-quincunx")
+        assert geom_q.unit == "px"
+        assert geom_q.grid_shape is None
+        assert len(geom_q.cells) == 5
+
+        # Out-of-bounds cell rejected without silent clipping
+        oob_cells = [
+            CellGeometry(cell_id="BAD", polygon=_rect_poly(500.0, 0.0, 750.0, 300.0)),
+        ]
+        with pytest.raises(CoordinateMappingError, match="outside revision bounds"):
+            build_reviewer_strip_geometry(rev, oob_cells, geometry_id="geom-oob")
+
+        # Empty cells rejected
+        with pytest.raises(CoordinateMappingError):
+            build_reviewer_strip_geometry(rev, [], geometry_id="geom-empty")
+
+    def test_apply_reviewer_instance_edits_derives_child_revision_and_preserves_original_raw(
+        self,
+    ) -> None:
+        rev = _make_photo_revision(width=1000.0, height=500.0)
+        inst = Instance(
+            instance_id="inst-001",
+            type=FieldType.BATCH,
+            raw="LOT 00?",
+            original_raw="LOT 00?",
+            polygon=_rect_poly(100.0, 100.0, 220.0, 150.0),
+            raw_box_2d=Box2D(y0=200.0, x0=100.0, y1=300.0, x1=220.0),
+            layer=LayerType.VARIABLE_CODER,
+            permission=PlacementPermission.LOCKED,
+            observation_state=ObservationState.PARTIAL,
+            review_state=ReviewState.UNREVIEWED,
+        )
+
+        new_poly = _rect_poly(105.0, 102.0, 240.0, 152.0)
+        child_rev, updated = apply_reviewer_instance_edits(
+            rev,
+            [inst],
+            {
+                "inst-001": {
+                    "raw": "LOT 001",
+                    "approved_value_ref": "LOT 001",
+                    "polygon": new_poly,
+                    "observation_state": ObservationState.VISIBLE,
+                    "review_state": ReviewState.CONFIRMED,
+                    "semantic_group": "pkt-1",
+                }
+            },
+            reviewer="qa_engineer",
+            notes="Verified batch on physical strip and tightened box",
+        )
+
+        assert child_rev.parent_revision_id == rev.revision_id
+        assert child_rev.revision_id != rev.revision_id
+        assert child_rev.revision_digest != rev.revision_digest
+        assert child_rev.reviewer == "qa_engineer"
+        assert len(updated) == 1
+        edited = updated[0]
+        assert edited.raw == "LOT 001"
+        assert edited.original_raw == "LOT 00?"  # Strictly preserved!
+        assert edited.approved_value_ref == "LOT 001"
+        assert edited.polygon == new_poly
+        assert edited.raw_box_2d is None  # Cleared because polygon moved
+        assert edited.observation_state == ObservationState.VISIBLE
+        assert edited.review_state == ReviewState.CONFIRMED
+        assert edited.semantic_group == "pkt-1"
+        # Input instance remained immutable
+        assert inst.raw == "LOT 00?"
+
+        # Rejects out-of-bounds edited polygon and unknown instance ID
+        with pytest.raises(CoordinateMappingError, match="outside revision bounds"):
+            apply_reviewer_instance_edits(
+                rev,
+                [inst],
+                {"inst-001": {"polygon": _rect_poly(900.0, 100.0, 1200.0, 150.0)}},
+                reviewer="qa_engineer",
+            )
+        with pytest.raises(CoordinateMappingError, match="Unknown instance_id"):
+            apply_reviewer_instance_edits(
+                rev,
+                [inst],
+                {"inst-missing": {"raw": "X"}},
+                reviewer="qa_engineer",
+            )

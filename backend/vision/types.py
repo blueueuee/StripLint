@@ -264,6 +264,19 @@ class SyntheticRenderResult(BaseModel):
 # ---------------------------------------------------------------------------
 # CP2E — Deterministic Semantic Validation
 # ---------------------------------------------------------------------------
+TruncationCause = Literal[
+    "complete",
+    "manufacturing_edge_truncated",
+    "dispensing_cut_truncated",
+    "glare_wrinkle_embossed",
+    "handwriting_obscured",
+    "photo_frame_clipped",
+    "low_resolution",
+    "absent",
+    "unknown",
+]
+
+
 class SemanticValidationResult(BaseModel):
     """Result of validating untrusted model output into draft shared ``Instance`` records."""
 
@@ -279,6 +292,8 @@ class SemanticValidationResult(BaseModel):
     uncertain_instance_ids: list[str] = Field(default_factory=list)
     contradictory_fields: list[str] = Field(default_factory=list)
     prompt_injection_detected: bool = False
+    name_alias_warnings: list[str] = Field(default_factory=list)
+    truncation_classifications: dict[str, TruncationCause] = Field(default_factory=dict)
 
 
 class VisionValidationReport(BaseModel):
@@ -292,6 +307,7 @@ class VisionValidationReport(BaseModel):
     scale_calibrated: bool = False
     contradictory_fields: list[str] = Field(default_factory=list)
     issues: list[str] = Field(default_factory=list)
+    review_notes: list[str] = Field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -389,6 +405,52 @@ class DualLocalizationReport(BaseModel):
     slot_report: AggregateEvalReport
     glyph_report: AggregateEvalReport
     sensitivity_by_threshold: dict[str, dict[str, float | None]] = Field(default_factory=dict)
+
+
+class RealPhotoRefOccurrence(BaseModel):
+    """Real-photo reference occurrence supporting nullable/unconfirmed/approximate entries."""
+
+    model_config = ConfigDict(frozen=True)
+
+    occurrence_id: str = Field(min_length=1)
+    field_type: str = Field(min_length=1)
+    expected_raw: str | None = None
+    is_required: bool = True
+    visibility: Literal["clear", "partial", "degraded", "unreadable", "absent"] = "clear"
+    status: Literal["human_verified", "ai_candidate_unconfirmed"] = "ai_candidate_unconfirmed"
+    human_confirmation_needed: bool = True
+    polygon_px: Polygon2D | None = None
+    approximate_only: bool = True
+    interference: str | None = None
+
+
+class RealPhotoEvalReport(BaseModel):
+    """Honest real-photo evaluation keeping strict vs normalized and unverified vs verified apart."""
+
+    model_config = ConfigDict(frozen=True)
+
+    sample_id: str
+    reference_status: Literal["human_verified", "ai_candidate_unconfirmed", "mixed"]
+    formal_metrics_allowed: bool
+    required_gt_count: int = Field(ge=0)
+    readable_gt_count: int = Field(ge=0)
+    unreadable_or_partial_gt_count: int = Field(ge=0)
+    pred_count: int = Field(ge=0)
+    matched_count: int = Field(ge=0)
+    missed_gt_count: int = Field(ge=0)
+    false_positive_count: int = Field(ge=0)
+    abstained_pred_count: int = Field(ge=0)
+    incorrect_accepted_count: int = Field(ge=0)
+    manual_review_required: bool = True
+    precision: float | None = Field(default=None, ge=0.0, le=1.0)
+    recall: float | None = Field(default=None, ge=0.0, le=1.0)
+    f1: float | None = Field(default=None, ge=0.0, le=1.0)
+    strict_exact_accuracy: float | None = Field(default=None, ge=0.0, le=1.0)
+    unicode_normalized_accuracy: float | None = Field(default=None, ge=0.0, le=1.0)
+    mean_iou: float | None = Field(default=None, ge=0.0, le=1.0)
+    localization_status: str = "unavailable_approximate_only"
+    human_review_checklist: list[str] = Field(default_factory=list)
+    notes: list[str] = Field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------

@@ -25,7 +25,8 @@ from backend.vision.errors import (
     VisionError,
     VisualTestError,
 )
-from backend.vision.evaluation import evaluate_dual_localization
+from backend.vision.evaluation import evaluate_dual_localization, evaluate_real_photo_predictions
+from backend.vision.geometry import apply_reviewer_instance_edits, build_reviewer_strip_geometry
 from backend.vision.service import VisionService, extract, render_detection_overlay
 from backend.vision.synthetic import render_retained_geometry_fragment
 from backend.vision.types import (
@@ -40,6 +41,8 @@ from backend.vision.types import (
     PreflightVisualPlan,
     RawDetectedInstance,
     RawExtractionPayload,
+    RealPhotoEvalReport,
+    RealPhotoRefOccurrence,
     RectificationResult,
     RouterOutcome,
     SampleEvalMetrics,
@@ -49,10 +52,12 @@ from backend.vision.types import (
     SyntheticRenderResult,
     SyntheticStripManifest,
     TokenUsage,
+    TruncationCause,
     ViewTransformSpec,
     VisionValidationReport,
     VisualTestLimits,
 )
+from backend.vision.validation import classify_occurrence_truncation
 
 __all__ = [
     "AggregateEvalReport",
@@ -73,6 +78,8 @@ __all__ = [
     "PreflightVisualPlan",
     "RawDetectedInstance",
     "RawExtractionPayload",
+    "RealPhotoEvalReport",
+    "RealPhotoRefOccurrence",
     "RectificationError",
     "RectificationResult",
     "ResolvedFragmentSpec",
@@ -84,6 +91,7 @@ __all__ = [
     "SyntheticRenderResult",
     "SyntheticStripManifest",
     "TokenUsage",
+    "TruncationCause",
     "ViewTransformSpec",
     "VisionConfig",
     "VisionError",
@@ -92,7 +100,11 @@ __all__ = [
     "VisualTestError",
     "VisualTestLimits",
     "VisualTestService",
+    "apply_reviewer_instance_edits",
+    "build_reviewer_strip_geometry",
+    "classify_occurrence_truncation",
     "evaluate_dual_localization",
+    "evaluate_real_photo_predictions",
     "extract",
     "load_local_env",
     "preflight_visual_test",
