@@ -83,7 +83,8 @@ def verify_candidate_independently(
     check_master_consistency(selected_instances)
     active = [i for i in selected_instances if i.review_state != ReviewState.REJECTED]
 
-    # 1. Verify all LOCKED baseline instances remain untouched
+    # 1. Verify all LOCKED baseline instances remain untouched & record unchanged LOCKED IDs
+    unchanged_locked_baseline_ids: set[str] = set()
     if baseline_instances is not None:
         active_by_id = {i.instance_id: i for i in active}
         for b_inst in baseline_instances:
@@ -93,12 +94,20 @@ def verify_candidate_independently(
                 cand_inst = active_by_id.get(b_inst.instance_id)
                 if (
                     cand_inst is None
+                    or cand_inst.permission != PlacementPermission.LOCKED
+                    or cand_inst.layer != b_inst.layer
                     or cand_inst.polygon != b_inst.polygon
                     or cand_inst.raw != b_inst.raw
                 ):
                     raise VerificationDiscrepancyError(
                         f"Missing or modified locked baseline instance: {b_inst.instance_id!r}"
                     )
+                unchanged_locked_baseline_ids.add(b_inst.instance_id)
+    preexisting_locked_pairs: set[frozenset[str]] = {
+        frozenset((id_a, id_b))
+        for idx_a, id_a in enumerate(sorted(unchanged_locked_baseline_ids))
+        for id_b in sorted(unchanged_locked_baseline_ids)[idx_a + 1 :]
+    }
 
     # 2. Verify repetition copy bounds per required field
     bounds_by_field = {rb.field: rb for rb in process_profile.repetition_bounds}
@@ -196,6 +205,18 @@ def verify_candidate_independently(
                     )
                     if same_packet:
                         continue
+                    if (
+                        inst_a.permission == PlacementPermission.LOCKED
+                        and inst_b.permission == PlacementPermission.LOCKED
+                        and preexisting_locked_pairs
+                    ):
+                        base_a = inst_a.instance_id.split("@tile", 1)[0]
+                        base_b = inst_b.instance_id.split("@tile", 1)[0]
+                        if (
+                            base_a != base_b
+                            and frozenset((base_a, base_b)) in preexisting_locked_pairs
+                        ):
+                            continue
                     overlap = poly_a.intersection(poly_b).area
                     too_close = clearance > 0 and poly_a.distance(poly_b) < clearance - dist_tol
                     if overlap > overlap_area_tol or too_close:

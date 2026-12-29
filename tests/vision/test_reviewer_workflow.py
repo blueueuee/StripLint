@@ -888,3 +888,111 @@ def test_non_px_cell_partition_unit_rejected() -> None:
         validate_and_apply_reviewer_confirmation(
             ReviewerConfirmationBundle.model_validate(data), ext
         )
+
+
+# ---------------------------------------------------------------------------
+# Stage 5 Track B integrations (incomplete fragments + cavity-aware cuts)
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("stub", ["-500", "-650", "Brand-"])
+def test_incomplete_fragment_cannot_be_confirmed_as_visible_identity(stub: str) -> None:
+    ext = _make_synthetic_extract()
+    data = _make_confirmed_bundle_dict(ext)
+    data["instance_confirmations"][0]["raw"] = stub
+    data["instance_confirmations"][0]["observation_state"] = ObservationState.VISIBLE.value
+    data["instance_confirmations"][0]["review_state"] = ReviewState.CONFIRMED.value
+    with pytest.raises(ReviewerWorkflowError, match="incomplete fragment"):
+        validate_and_apply_reviewer_confirmation(
+            ReviewerConfirmationBundle.model_validate(data), ext
+        )
+
+    # Explicitly marking it partial or rejected is allowed
+    data_partial = _make_confirmed_bundle_dict(ext)
+    data_partial["instance_confirmations"][0]["raw"] = stub
+    data_partial["instance_confirmations"][0]["observation_state"] = ObservationState.PARTIAL.value
+    data_partial["instance_confirmations"][0]["review_state"] = ReviewState.EDITED.value
+    handoff = validate_and_apply_reviewer_confirmation(
+        ReviewerConfirmationBundle.model_validate(data_partial), ext
+    )
+    assert any(i.observation_state == ObservationState.PARTIAL for i in handoff.instances)
+
+
+def test_cavity_polygon_registration_and_seam_cut_violation_rejected() -> None:
+    ext = _make_synthetic_extract()
+    quad = [[100.0, 80.0], [700.0, 80.0], [700.0, 520.0], [100.0, 520.0]]
+    digest = compute_foil_corners_digest(quad)
+    outline = _rect_poly(0.0, 0.0, 600.0, 440.0)
+
+    def _norm_box(u0: float, v0: float, u1: float, v1: float) -> list[list[float]]:
+        return [[u0, v0], [u1, v0], [u1, v1], [u0, v1]]
+
+    # 1. Valid non-overlapping cavities cleanly inside cells pass!
+    ok_data = _make_confirmed_bundle_dict(
+        ext,
+        corners=quad,
+        pockets=[("P01", 0.25, 0.50), ("P02", 0.75, 0.50)],
+    )
+    ok_data["pocket_proposals"]["items"][0]["contour_points_norm"] = _norm_box(
+        0.15, 0.35, 0.35, 0.65
+    )
+    ok_data["pocket_proposals"]["items"][1]["contour_points_norm"] = _norm_box(
+        0.65, 0.35, 0.85, 0.65
+    )
+    handoff = validate_and_apply_reviewer_confirmation(
+        ReviewerConfirmationBundle.model_validate(ok_data), ext
+    )
+    assert len(handoff.geometry.cells) == 2
+
+    # 2. Seam cutting straight through P01's cavity interior MUST be rejected!
+    cut_data = _make_confirmed_bundle_dict(
+        ext,
+        corners=quad,
+        pockets=[("P01", 0.25, 0.50), ("P02", 0.75, 0.50)],
+    )
+    # Enlarge P01 cavity across u=0.50 where the vertical seam sits
+    cut_data["pocket_proposals"]["items"][0]["contour_points_norm"] = _norm_box(
+        0.18, 0.30, 0.58, 0.70
+    )
+    cut_data["pocket_proposals"]["items"][1]["contour_points_norm"] = _norm_box(
+        0.68, 0.35, 0.85, 0.65
+    )
+    cut_data["cell_partition_proposal"].update(
+        {
+            "partition_mode": "custom_foil_rectified",
+            "applied_transform": "0deg",
+            "applied_foil_corners_digest": digest,
+            "outline_polygon": outline.model_dump(),
+            "cells": [
+                CellGeometry(cell_id="C01", polygon=_rect_poly(0, 0, 300, 440)).model_dump(),
+                CellGeometry(cell_id="C02", polygon=_rect_poly(300, 0, 600, 440)).model_dump(),
+            ],
+            "seam_polylines": [
+                SeamPolyline(
+                    seam_id="seam-C01-C02",
+                    cell_a="C01",
+                    cell_b="C02",
+                    points=[Point2D(x=300.0, y=0.0), Point2D(x=300.0, y=440.0)],
+                ).model_dump()
+            ],
+        }
+    )
+    with pytest.raises(ReviewerWorkflowError, match="cavity|cut|intersects"):
+        validate_and_apply_reviewer_confirmation(
+            ReviewerConfirmationBundle.model_validate(cut_data), ext
+        )
+
+    # 3. Overlapping cavity polygons MUST be rejected during registration!
+    ov_data = _make_confirmed_bundle_dict(
+        ext,
+        corners=quad,
+        pockets=[("P01", 0.35, 0.50), ("P02", 0.60, 0.50)],
+    )
+    ov_data["pocket_proposals"]["items"][0]["contour_points_norm"] = _norm_box(
+        0.20, 0.30, 0.55, 0.70
+    )
+    ov_data["pocket_proposals"]["items"][1]["contour_points_norm"] = _norm_box(
+        0.45, 0.30, 0.80, 0.70
+    )
+    with pytest.raises(ReviewerWorkflowError, match="registration|overlap"):
+        validate_and_apply_reviewer_confirmation(
+            ReviewerConfirmationBundle.model_validate(ov_data), ext
+        )

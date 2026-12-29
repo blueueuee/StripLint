@@ -1,0 +1,285 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>StripLint Stage 5B — Local Engineering Evaluation Workbench</title>
+<link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+<header>
+  <div>
+    <h1>StripLint Stage 5B — Local Engineering Evaluation Workbench</h1>
+    <div class="sub">Localhost only · Zero Gemini API calls (12/12 exhausted) · Automatic ruler measurement, OpenCV geometry &amp; real CP-SAT solver</div>
+  </div>
+  <div class="toolbar" style="margin:0">
+    <label>Sample <select id="sampleSelect"></select></label>
+    <button id="btnAutoAnalyze" class="cta" title="Automatically detect strip, cavities, ruler scale, D4 alignment, review summary, and run a provisional hypothetical optimization">ANALYZE &amp; OPTIMIZE</button>
+    <span id="evidenceBadge" class="badge info">Loading...</span>
+    <span class="badge warn">Prototype — non-regulatory</span>
+  </div>
+</header>
+
+<nav class="stages">
+  <div class="stage-tabs">
+    <button class="stage-btn active" data-stage="detect">1. DETECT &amp; RULER</button>
+    <button class="stage-btn" data-stage="review">2. REVIEW</button>
+    <button class="stage-btn" data-stage="audit">3. AUDIT</button>
+    <button class="stage-btn" data-stage="optimize">4. OPTIMIZE</button>
+    <button class="stage-btn" data-stage="compare">5. COMPARE</button>
+  </div>
+  <div class="sub" id="activeContextSummary">Active sample: —</div>
+</nav>
+
+<div id="progressStrip" class="progress-strip">
+  <span class="sub" style="margin-right:4px">Pipeline:</span>
+  <span class="prog-step" data-pstep="boundary"><i class="dot"></i>Boundary</span>
+  <span class="prog-step" data-pstep="pockets"><i class="dot"></i>Cavity Contours</span>
+  <span class="prog-step" data-pstep="ruler"><i class="dot"></i>Ruler Scale</span>
+  <span class="prog-step" data-pstep="align"><i class="dot"></i>D4 Alignment</span>
+  <span class="prog-step" data-pstep="ocr"><i class="dot"></i>OCR Evidence</span>
+  <span class="prog-step" data-pstep="review"><i class="dot"></i>Smart Review</span>
+  <span class="prog-step" data-pstep="optimize"><i class="dot"></i>CP-SAT Optimize</span>
+  <span class="prog-step" data-pstep="verify"><i class="dot"></i>Indep. Verify</span>
+</div>
+
+<main>
+  <div id="globalBanner" class="banner info hidden"></div>
+
+  <!-- 1. DETECT & RULER -->
+  <section id="stage-detect" class="stage-panel active">
+    <div class="card">
+      <h2>Physical Strip Segmentation, Refined Cavity Footprints &amp; Automatic D4 Registration</h2>
+      <div class="toolbar">
+        <button id="btnZoomIn">Zoom +</button>
+        <button id="btnZoomOut">Zoom −</button>
+        <button id="btnZoomReset">Reset View</button>
+        <button id="btnModeCorners" class="active">Drag Corners / Inspect</button>
+        <button id="btnModeAddPocket">Add Pocket</button>
+        <button id="btnDeletePocket" class="danger" disabled>Delete Pocket</button>
+        <label class="chk"><input id="lyrOutline" type="checkbox" checked> Physical outline</label>
+        <label class="chk"><input id="lyrCavity" type="checkbox" checked> Refined cavities</label>
+        <label class="chk"><input id="lyrRawCavity" type="checkbox"> Raw cavities</label>
+        <label class="chk"><input id="lyrCenters" type="checkbox" checked> Centers</label>
+        <label class="chk"><input id="lyrCells" type="checkbox" checked> Cells</label>
+        <label class="chk"><input id="lyrSeams" type="checkbox" checked> Seams</label>
+        <label class="chk"><input id="lyrText" type="checkbox" checked> Text polygons</label>
+        <label class="chk"><input id="lyrWarp" type="checkbox" checked> Warped front</label>
+        <label class="chk">Opacity <input id="warpOpacity" type="range" min="0" max="100" value="40"></label>
+      </div>
+      <div class="toolbar">
+        <span class="sub">D4 orientation (front → foil):</span>
+        <div id="d4Buttons" class="pill-row"></div>
+        <button id="btnReproject" class="primary">Reproject &amp; Validate Cuts</button>
+        <button id="btnAdjustSeams">Adjust Seams Away From Cavities</button>
+      </div>
+      <div id="d4RankingBanner" class="banner info hidden"></div>
+      <div class="grid-2">
+        <div>
+          <h3>Front Photo (editable strip quad &amp; raw/refined cavities)</h3>
+          <div class="canvas-wrap"><canvas id="frontCanvas"></canvas></div>
+        </div>
+        <div>
+          <h3>Foil Photo (tight quad, warped front PNG, projected cavities &amp; seams)</h3>
+          <div class="canvas-wrap"><canvas id="foilCanvas"></canvas></div>
+        </div>
+      </div>
+      <div id="detectDiag" class="mono sub" style="margin-top:8px"></div>
+    </div>
+
+    <div class="card" id="rulerCard">
+      <h2>Automatic Ruler Measurement &amp; Minimal 2-Point Fallback</h2>
+      <div class="toolbar">
+        <button id="btnAnalyzeRuler" class="primary">Analyze Ruler Photo</button>
+        <button id="btnModeTwoPoint">2-Point Click Calibration</button>
+        <label>Known span (mm) <input id="tpDistanceMm" type="number" value="50" min="1" max="300" step="0.5" style="width:68px"></label>
+        <button id="btnApplyTwoPoint" disabled>Apply 2-Point Scale</button>
+        <button id="btnClearTwoPoint">Clear Points</button>
+        <span id="rulerStatusBadge" class="badge info">Not analyzed</span>
+      </div>
+      <div id="rulerLimitBanner" class="banner warn hidden"></div>
+      <div id="rulerKpis" class="kpi-grid"></div>
+      <div class="grid-2">
+        <div>
+          <h3>Detected Ruler Overlay (ticks, span &amp; strip boundary)</h3>
+          <div class="canvas-wrap ruler-wrap" id="rulerOverlayWrap">
+            <img id="rulerOverlayImg" class="ruler-img hidden" alt="Ruler calibration overlay">
+            <div id="rulerEmptyMsg" class="sub" style="padding:20px;text-align:center">Select a real-photo strip to inspect its ruler photograph.</div>
+          </div>
+        </div>
+        <div>
+          <h3>Interactive 2-Point Fallback Canvas (click two known ruler ticks)</h3>
+          <div class="canvas-wrap ruler-wrap"><canvas id="rulerCanvas"></canvas></div>
+          <div id="tpReadout" class="sub mono" style="margin-top:6px">Points selected: 0 / 2</div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 2. REVIEW -->
+  <section id="stage-review" class="stage-panel">
+    <div class="card" id="smartReviewCard">
+      <h2>Smart Review Summary (Grouped Uncertainties &amp; Quick Actions)</h2>
+      <div id="smartReviewBanner" class="banner info hidden"></div>
+      <div class="toolbar">
+        <button id="btnJumpBatch">Review Ambiguous Batch</button>
+        <button id="btnJumpOrient">Check Orientation</button>
+        <button id="btnJumpRuler">Inspect Ruler Scale</button>
+        <button id="btnAcceptAssumpQuick">Accept Displayed Assumptions</button>
+        <button id="btnConfirmCleanBatch">Confirm Unflagged Visible Fields</button>
+        <button id="btnContinueProvisional" class="primary">Run Provisional Simulation</button>
+      </div>
+      <div id="smartReviewGrid" class="grid-4"></div>
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <h2>Extracted Occurrences &amp; Partial OCR Evidence</h2>
+        <div class="scroll-y">
+          <table>
+            <thead>
+              <tr>
+                <th>OK</th><th>Field</th><th>Display Candidate</th><th>Raw</th><th>Obs</th><th>Review</th><th>Approved Ref</th>
+              </tr>
+            </thead>
+            <tbody id="ocrTableBody"></tbody>
+          </table>
+        </div>
+        <div id="instanceEditor" class="card" style="background:var(--surface-2);margin-top:10px"></div>
+      </div>
+      <div class="card">
+        <h2>Deterministic Non-Generative Crop Previews (Rotated, Magnified, Enhanced)</h2>
+        <div id="cropInfo" class="sub" style="margin-bottom:8px">Select any occurrence to inspect original and deterministic rotated/enhanced crops.</div>
+        <div id="cropGrid" class="crop-grid"></div>
+      </div>
+    </div>
+    <div class="card">
+      <h2>Explicit Human Review &amp; Save / Reload (Zero Auto-Confirmation)</h2>
+      <div class="toolbar">
+        <label>Reviewer <input id="revName" type="text" placeholder="Your name"></label>
+        <label class="chk"><input id="chkFoil" type="checkbox"> Foil quad confirmed</label>
+        <label class="chk"><input id="chkOrient" type="checkbox"> D4 orientation confirmed</label>
+        <label class="chk"><input id="chkMirror" type="checkbox"> Mirror verified</label>
+        <label class="chk"><input id="chkPockets" type="checkbox"> Cavity outlines confirmed</label>
+        <label class="chk"><input id="chkCells" type="checkbox"> Cells &amp; seams confirmed</label>
+        <label class="chk"><input id="chkTop" type="checkbox"> TOP-LEVEL confirmed</label>
+      </div>
+      <div class="toolbar">
+        <button id="btnSaveReview" class="primary">Save Local Review</button>
+        <button id="btnExportReport">Export Report JSON</button>
+        <span id="reviewStatus" class="sub"></span>
+      </div>
+      <div id="blockersBox" class="banner warn hidden"></div>
+    </div>
+  </section>
+
+  <!-- 3. AUDIT -->
+  <section id="stage-audit" class="stage-panel">
+    <div class="card">
+      <h2>Deterministic Fragmentation Audit (Real backend.engine)</h2>
+      <div class="toolbar">
+        <button id="btnRunAudit" class="primary">Run Formal Confirmed Audit</button>
+        <span id="auditStatus" class="sub"></span>
+      </div>
+      <div id="auditErrorBox" class="banner danger hidden"></div>
+      <div id="auditKpis" class="kpi-grid"></div>
+      <div id="auditDetails" class="mono sub"></div>
+    </div>
+  </section>
+
+  <!-- 4. OPTIMIZE -->
+  <section id="stage-optimize" class="stage-panel">
+    <div class="card">
+      <h2>Real CP-SAT Redesign Optimization (Zero Hardcoded Solutions · Active Sample Only)</h2>
+      <div id="optHeaderMeta" class="meta-bar">
+        <span id="optMetaSample"><b>Sample:</b> —</span>
+        <span id="optMetaPockets"><b>Pockets:</b> —</span>
+        <span id="optMetaRevision"><b>Revision:</b> —</span>
+        <span id="optMetaDims"><b>Dimensions:</b> —</span>
+        <span id="optMetaBadge" class="badge info">No run yet</span>
+      </div>
+
+      <div id="simAssumptionsBox" class="card" style="background:var(--surface-2);display:none">
+        <h3>Hypothetical DESIGN_SIMULATION Assumptions (Separate from Confirmed PHOTO_AUDIT)</h3>
+        <div class="toolbar">
+          <label>Strip W (mm) <input id="simW" type="number" value="0" step="0.5" min="10" style="width:74px"></label>
+          <label>Strip H (mm) <input id="simH" type="number" value="0" step="0.5" min="10" style="width:74px"></label>
+          <span id="simDimsSource" class="badge info">Not measured yet</span>
+          <label>Pocket margin (mm) <input id="simPM" type="number" value="0.5" step="0.1" min="0" style="width:65px"></label>
+          <label>Sim placeholder BATCH <input id="simPhBatch" type="text" value="SIM-PLACEHOLDER-BATCH" style="width:195px"></label>
+          <label class="chk"><input id="simAllowOverCav" type="checkbox" checked> Allow lidding-foil print over cavities (cuts stay outside)</label>
+          <label class="chk"><input id="simAcceptAssumptions" type="checkbox"> I accept these hypothetical assumptions</label>
+        </div>
+      </div>
+
+      <div class="toolbar">
+        <label>Mode
+          <select id="optMode">
+            <option value="fixed_budget">Mode A — Fixed printing budget</option>
+            <option value="additional_budget" selected>Mode B — Additional printing budget</option>
+            <option value="min_budget_target">Mode C — Minimum budget for target</option>
+          </select>
+        </label>
+        <label>Granularity
+          <select id="optGranularity">
+            <option value="grouped_packets">Grouped packets</option>
+            <option value="independent_fields">Independent fields</option>
+          </select>
+        </label>
+        <label>Extra copies <input id="optExtra" type="number" value="1" min="0" max="10" style="width:55px"></label>
+        <label>Target joint % <input id="optTarget" type="number" value="35" min="1" max="100" style="width:60px"></label>
+        <label class="chk"><input id="optReloc" type="checkbox" checked> Allow relocation</label>
+        <label class="chk"><input id="optFixedOnly" type="checkbox"> Fixed sites only</label>
+        <label class="chk"><input id="optFloors" type="checkbox" checked> Protect baseline floors</label>
+        <label class="chk"><input id="optPhotoOverlay" type="checkbox"> Source photo overlay</label>
+        <button id="btnRunProvisional" class="cta hidden">Run Provisional Simulation</button>
+        <button id="btnRunOptimize" class="primary">Run Formal Confirmed Optimize</button>
+      </div>
+
+      <div id="optErrorBox" class="banner danger hidden"></div>
+      <div id="optBanner" class="banner info hidden"></div>
+      <div id="optKpis" class="kpi-grid"></div>
+      <div id="frontierWrap" class="card" style="background:var(--surface-2);display:none">
+        <h3>Mode C Pareto Frontier (click a point to view its verified polygons)</h3>
+        <div id="frontierButtons" class="pill-row"></div>
+      </div>
+      <div class="grid-3">
+        <div><h3>A. Original Reviewed / Source Layout</h3><div class="layout-svg-wrap"><svg id="svgOriginal"></svg></div></div>
+        <div><h3>B. Proposed Optimized Layout (actual solver polygons)</h3><div class="layout-svg-wrap"><svg id="svgOptimized"></svg></div></div>
+        <div><h3>C. Before / After Diff Overlay</h3><div class="layout-svg-wrap"><svg id="svgDiff"></svg></div></div>
+      </div>
+      <h3>Actual Returned Placement Table</h3>
+      <div class="scroll-y">
+        <table>
+          <thead><tr><th>Field</th><th>Text</th><th>Cell</th><th>Layer</th><th>Permission</th><th>Rect (mm)</th><th>Size (mm)</th><th>Status</th></tr></thead>
+          <tbody id="placementBody"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- 5. COMPARE -->
+  <section id="stage-compare" class="stage-panel">
+    <div class="card">
+      <h2>Before / After Fragment Explorer (Identical Events &amp; Scenarios)</h2>
+      <div id="compareSummary" class="sub" style="margin-bottom:8px">Run Optimize (Stage 4) or ANALYZE &amp; OPTIMIZE first to compare fragments.</div>
+      <div class="grid-2">
+        <div>
+          <h3>Newly Recovered Fragments</h3><div id="chipsRecovered" class="chip-list"></div>
+          <h3 style="margin-top:8px">Regressions</h3><div id="chipsRegressions" class="chip-list"></div>
+          <h3 style="margin-top:8px">Unchanged Failures</h3><div id="chipsFailures" class="chip-list"></div>
+        </div>
+        <div id="fragmentDetail" class="card" style="background:var(--surface-2)">
+          <div class="sub">Click any fragment ID chip to inspect exact PRESERVED / MISSING / UNKNOWN field states on outgoing and every remaining stock piece.</div>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<script src="/static/geom.js"></script>
+<script src="/static/canvas.js"></script>
+<script src="/static/optimize_view.js"></script>
+<script src="/static/app.js"></script>
+</body>
+</html>

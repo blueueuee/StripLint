@@ -93,7 +93,7 @@ def compute_robustness_from_matrix(
     for w in weights:
         if isinstance(w, bool) or not math.isfinite(w) or w < 0.0:
             raise ValueError(f"All event weights must be finite and non-negative, got {w!r}")
-    w_sum = sum(weights)
+    w_sum = math.fsum(weights)
     if not math.isfinite(w_sum) or w_sum <= 0.0:
         raise ValueError("Sum of event weights must be finite and strictly positive")
 
@@ -104,17 +104,15 @@ def compute_robustness_from_matrix(
     for sid, row in scenario_outcomes.items():
         if len(row) != num_events:
             raise ValueError(f"Scenario {sid!r} length {len(row)} != weights length {num_events}")
-        c_per_u[sid] = (
-            sum(w * (1.0 if b else 0.0) for w, b in zip(weights, row, strict=True)) / w_sum
-        )
+        raw_rate = math.fsum(w for w, b in zip(weights, row, strict=True) if b) / w_sum
+        c_per_u[sid] = min(1.0, max(0.0, raw_rate))
 
-    mean_val = sum(c_per_u.values()) / len(sids)
-    worst_val = min(c_per_u.values())
-    stable_num = 0.0
-    for idx, w in enumerate(weights):
-        if all(bool(scenario_outcomes[sid][idx]) for sid in sids):
-            stable_num += w
-    stable_val = stable_num / w_sum
+    mean_val = min(1.0, max(0.0, math.fsum(c_per_u.values()) / len(sids)))
+    worst_val = min(1.0, max(0.0, min(c_per_u.values())))
+    stable_num = math.fsum(
+        w for idx, w in enumerate(weights) if all(bool(scenario_outcomes[sid][idx]) for sid in sids)
+    )
+    stable_val = min(1.0, max(0.0, stable_num / w_sum))
 
     nom_val: float | None = None
     if nominal_id is not None and nominal_id in c_per_u:
