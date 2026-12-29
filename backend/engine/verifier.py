@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import math
 from collections import defaultdict
 from collections.abc import Sequence
+from fractions import Fraction
 
 from shapely.geometry import Polygon
 from shapely.ops import unary_union
@@ -295,10 +297,33 @@ def verify_candidate_independently(
                         protected_event_ids=set(plan.baseline_floors.pinned_event_ids),
                     )
                     ev_list = [s.event for s in strat]
-                    weights = [s.weight for s in strat]
+                    weights = [
+                        s.weight * plan.event_weights.get(s.event.event_id, 1.0) for s in strat
+                    ]
                 else:
                     ev_list = base_ev
                     weights = [plan.event_weights.get(e.event_id, 1.0) for e in ev_list]
+            if event_weights is not None:
+                weights = list(event_weights)
+
+        # Independently validate finite non-negative weights with strictly positive total
+        weight_fracs: list[Fraction] = []
+        if ev_list:
+            if len(weights) != len(ev_list):
+                raise ValueError(
+                    f"events length ({len(ev_list)}) != weights length ({len(weights)})"
+                )
+            for w in weights:
+                if isinstance(w, bool) or not math.isfinite(w) or w < 0.0:
+                    raise ValueError(
+                        f"All event weights must be finite and non-negative, got {w!r}"
+                    )
+                weight_fracs.append(Fraction(str(float(w))))
+            total_w = sum(weight_fracs, Fraction(0))
+            if total_w <= 0:
+                raise ValueError("Sum of event weights must be finite and strictly positive")
+        else:
+            total_w = Fraction(0)
 
         cand_cache = _PieceEvaluatorCache(
             geometry=geometry,
@@ -337,12 +362,44 @@ def verify_candidate_independently(
                 PopulationProfile.ALL_CONNECTED, ev_list, weights, plan.joint_scenarios, base_cache
             )
             floors = plan.baseline_floors
-            if (
-                floors.protect_outgoing_overall
-                and cand_sum.outgoing_successes < base_sum.outgoing_successes
-            ):
+            # Compute exact Fraction weighted scores directly & independently of CP-SAT int scaling
+            base_out_w = sum(
+                (
+                    fw
+                    for ev, fw in zip(ev_list, weight_fracs, strict=True)
+                    if base_out.get(ev.event_id, False)
+                ),
+                Fraction(0),
+            )
+            cand_out_w = sum(
+                (
+                    fw
+                    for ev, fw in zip(ev_list, weight_fracs, strict=True)
+                    if cand_out.get(ev.event_id, False)
+                ),
+                Fraction(0),
+            )
+            base_joint_w = sum(
+                (
+                    fw
+                    for ev, fw in zip(ev_list, weight_fracs, strict=True)
+                    if base_joint.get(ev.event_id, False)
+                ),
+                Fraction(0),
+            )
+            cand_joint_w = sum(
+                (
+                    fw
+                    for ev, fw in zip(ev_list, weight_fracs, strict=True)
+                    if cand_joint.get(ev.event_id, False)
+                ),
+                Fraction(0),
+            )
+
+            if floors.protect_outgoing_overall and cand_out_w < base_out_w:
                 raise VerificationDiscrepancyError(
-                    f"Baseline floor violated: outgoing {cand_sum.outgoing_successes} < {base_sum.outgoing_successes}"
+                    f"Baseline floor violated: weighted outgoing {float(cand_out_w):g}/{float(total_w):g} "
+                    f"< {float(base_out_w):g}/{float(total_w):g}"
                 )
             if (
                 floors.protect_singletons
@@ -360,9 +417,10 @@ def verify_candidate_independently(
                 raise VerificationDiscrepancyError(
                     f"Baseline floor violated: pairs {cand_sum.pair_successes} < {base_sum.pair_successes}"
                 )
-            if floors.protect_joint and cand_sum.joint_successes < base_sum.joint_successes:
+            if floors.protect_joint and cand_joint_w < base_joint_w:
                 raise VerificationDiscrepancyError(
-                    f"Baseline floor violated: joint {cand_sum.joint_successes} < {base_sum.joint_successes}"
+                    f"Baseline floor violated: weighted joint {float(cand_joint_w):g}/{float(total_w):g} "
+                    f"< {float(base_joint_w):g}/{float(total_w):g}"
                 )
             if floors.pin_prior_successes:
                 lost_o = [

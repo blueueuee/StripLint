@@ -131,3 +131,10 @@ class VisualTestError(VisionError):
 
     code = "visual_test_error"
     http_status_hint = 422
+
+
+class ReviewerWorkflowError(VisionError):
+    """Raised when human reviewer confirmation, homography, partition, or gating fails."""
+
+    code = "reviewer_workflow_error"
+    http_status_hint = 422

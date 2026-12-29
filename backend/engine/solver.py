@@ -18,6 +18,8 @@ from backend.engine.audit import (
     _summarize_population,
     _validate_plan_inputs,
     compute_design_delta,
+    exact_weighted_score,
+    resolve_primary_events_and_weights,
     run_audit,
 )
 from backend.engine.bounds import compute_bipartite_singleton_bound, compute_scarcity_bound
@@ -37,9 +39,6 @@ from backend.engine.topology import (
     SeparationEventSpec,
     enumerate_connected_events,
     enumerate_rectangular_events,
-    filter_connected_stock,
-    route_execution_mode,
-    sample_events_stratified,
 )
 from backend.engine.verifier import verify_candidate_independently
 from shared.schemas import (
@@ -51,7 +50,6 @@ from shared.schemas import (
     BudgetResponse,
     ComponentRole,
     DesignSnapshot,
-    ExecutionMode,
     FieldType,
     Instance,
     LayerType,
@@ -110,71 +108,63 @@ def _rect(x0: float, y0: float, x1: float, y1: float) -> Polygon2D:
     )
 
 
-def _rational_weights_to_reduced_ints(weights: Sequence[float]) -> list[int]:
-    """Convert positive finite rational weights to reduced exact positive integers (Report p. 16)."""
-    fracs: list[Fraction] = []
-    for w in weights:
-        if not math.isfinite(w) or w <= 0.0:
-            raise ValueError(f"All event weights must be finite and strictly positive, got {w!r}")
-        fracs.append(Fraction(w).limit_denominator(1_000_000))
-    lcm_den = 1
-    for f in fracs:
-        lcm_den = math.lcm(lcm_den, f.denominator)
-    ints = [int(f * lcm_den) for f in fracs]
+_MAX_EXACT_WEIGHT_LCM = 10**12
+_MAX_INT64_WEIGHT_SUM = 10**15
+
+
+def _reduce_ints_by_gcd(ints: list[int]) -> list[int]:
     g = 0
     for val in ints:
         g = math.gcd(g, val)
     return [val // g for val in ints] if g > 1 else ints
 
 
+def _try_exact_lcm_ints(fracs: Sequence[Fraction]) -> list[int] | None:
+    lcm_den = 1
+    for f in fracs:
+        lcm_den = math.lcm(lcm_den, f.denominator)
+        if lcm_den > _MAX_EXACT_WEIGHT_LCM:
+            return None
+    ints = _reduce_ints_by_gcd([int(f * lcm_den) for f in fracs])
+    if sum(ints) > _MAX_INT64_WEIGHT_SUM:
+        return None
+    return ints
+
+
+def _rational_weights_to_reduced_ints(weights: Sequence[float]) -> list[int]:
+    """Convert non-negative finite weights (with positive sum) to int64-safe reduced non-negative integers (Report p. 16)."""
+    if not weights:
+        raise ValueError("Event weights must be non-empty")
+    exact_fracs: list[Fraction] = []
+    for w in weights:
+        if isinstance(w, bool) or not math.isfinite(w) or w < 0.0:
+            raise ValueError(f"All event weights must be finite and non-negative, got {w!r}")
+        exact_fracs.append(Fraction(str(float(w))))
+    if sum(exact_fracs, Fraction(0)) <= 0:
+        raise ValueError("Sum of event weights must be finite and strictly positive")
+
+    exact_ints = _try_exact_lcm_ints(exact_fracs)
+    if exact_ints is not None:
+        return exact_ints
+
+    approx_ints = _try_exact_lcm_ints([f.limit_denominator(1_000_000) for f in exact_fracs])
+    if approx_ints is not None:
+        return approx_ints
+
+    # Bounded projection relative to max weight keeps sum(ints) <= _MAX_EXACT_WEIGHT_LCM (int64-safe)
+    max_f = max(exact_fracs)
+    scale_d = _MAX_EXACT_WEIGHT_LCM // max(1, len(exact_fracs))
+    projected = [0 if f == 0 else max(1, round(f * scale_d / max_f)) for f in exact_fracs]
+    return _reduce_ints_by_gcd(projected)
+
+
 def _resolve_frozen_events_and_weights(
     geometry: StripGeometry,
     plan: AuditPlan,
 ) -> tuple[list[SeparationEventSpec], list[float]]:
-    """Resolve primary bounded event list & weights matching run_audit (Report p. 29)."""
-    mode = route_execution_mode(geometry, plan.execution_mode, plan.limits)
-    active_pops = (
-        [PopulationProfile.RECTANGULAR]
-        if mode == ExecutionMode.RECTANGULAR
-        else list(plan.populations)
-    )
-    primary_pop = next(
-        (
-            k
-            for k in (
-                PopulationProfile.ALL_CONNECTED,
-                PopulationProfile.RECTANGULAR,
-                PopulationProfile.CONNECTED_STOCK,
-            )
-            if k in active_pops
-        ),
-        active_pops[0],
-    )
-    if primary_pop == PopulationProfile.RECTANGULAR:
-        ev_list = enumerate_rectangular_events(geometry)
-        return ev_list, [plan.event_weights.get(e.event_id, 1.0) for e in ev_list]
-
-    cap = (
-        plan.limits.max_events_interactive
-        if mode in (ExecutionMode.SAMPLED, ExecutionMode.STREAMED)
-        else None
-    )
-    all_conn = enumerate_connected_events(geometry, max_events=cap)
-    base_ev = (
-        filter_connected_stock(all_conn)
-        if primary_pop == PopulationProfile.CONNECTED_STOCK
-        else all_conn
-    )
-    if mode == ExecutionMode.SAMPLED:
-        target_n = plan.sampling_size or min(500, plan.limits.max_events_interactive, len(base_ev))
-        strat = sample_events_stratified(
-            base_ev,
-            target_sample_size=target_n,
-            seed=plan.sampling_seed or 42,
-            protected_event_ids=set(plan.baseline_floors.pinned_event_ids),
-        )
-        return [s.event for s in strat], [s.weight for s in strat]
-    return base_ev, [plan.event_weights.get(e.event_id, 1.0) for e in base_ev]
+    """Resolve primary bounded event list & composed HT weights matching run_audit (Report p. 29)."""
+    events, weights, _ = resolve_primary_events_and_weights(geometry, plan)
+    return events, weights
 
 
 def _resolve_frozen_events(geometry: StripGeometry, plan: AuditPlan) -> list[SeparationEventSpec]:
@@ -971,15 +961,21 @@ def _solve_field_cpsat_core(
 
     total_w = sum(w_ints)
     if min_joint_target_fraction is not None:
-        req_w = math.ceil(min_joint_target_fraction * total_w - 1e-9)
+        t_frac = Fraction(str(float(min_joint_target_fraction)))
+        req_w = (t_frac.numerator * total_w + t_frac.denominator - 1) // t_frac.denominator
         model.add(sum(w_ints[i] * joint_stable_vars[i] for i in range(len(ev_list))) >= req_w)
 
     if min_outgoing_target_fraction is not None:
-        req_out_w = math.ceil(min_outgoing_target_fraction * total_w - 1e-9)
+        t_out_frac = Fraction(str(float(min_outgoing_target_fraction)))
+        req_out_w = (
+            t_out_frac.numerator * total_w + t_out_frac.denominator - 1
+        ) // t_out_frac.denominator
         model.add(sum(w_ints[i] * out_stable_vars[i] for i in range(len(ev_list))) >= req_out_w)
 
     if min_singleton_target_fraction is not None and singleton_indices:
-        req_s = math.ceil(min_singleton_target_fraction * len(singleton_indices) - 1e-9)
+        t_s_frac = Fraction(str(float(min_singleton_target_fraction)))
+        n_sing = len(singleton_indices)
+        req_s = (t_s_frac.numerator * n_sing + t_s_frac.denominator - 1) // t_s_frac.denominator
         model.add(sum(out_stable_vars[i] for i in singleton_indices) >= req_s)
 
     joint_obj_expr = sum(w_ints[i] * joint_stable_vars[i] for i in range(len(ev_list)))
@@ -1083,6 +1079,37 @@ def _solve_field_cpsat_core(
     for idx, val in enumerate(best_x_vals):
         if val == 1:
             selected.extend(candidates[idx].instances)
+
+    # Exact post-solve Fraction guard for weighted floors & targets (guards fallback denominator rounding)
+    if (
+        enforce_baseline_floors
+        or min_joint_target_fraction is not None
+        or min_outgoing_target_fraction is not None
+    ):
+        sel_cache = _PieceEvaluatorCache(geometry, selected, scenarios, req_fields, process_profile)
+        _, sel_out_map, sel_joint_map, _ = _summarize_population(
+            PopulationProfile.ALL_CONNECTED, ev_list, weights, scenarios, sel_cache
+        )
+        base_out_exact, total_exact = exact_weighted_score(ev_list, weights, base_out_map)
+        sel_out_exact, _ = exact_weighted_score(ev_list, weights, sel_out_map)
+        base_joint_exact, _ = exact_weighted_score(ev_list, weights, base_joint_map)
+        sel_joint_exact, _ = exact_weighted_score(ev_list, weights, sel_joint_map)
+        if enforce_baseline_floors:
+            if plan.baseline_floors.protect_outgoing_overall and sel_out_exact < base_out_exact:
+                return SolverProofStatus.INFEASIBLE, [], elapsed
+            if plan.baseline_floors.protect_joint and sel_joint_exact < base_joint_exact:
+                return SolverProofStatus.INFEASIBLE, [], elapsed
+        if (
+            min_joint_target_fraction is not None
+            and sel_joint_exact < Fraction(str(float(min_joint_target_fraction))) * total_exact
+        ):
+            return SolverProofStatus.INFEASIBLE, [], elapsed
+        if (
+            min_outgoing_target_fraction is not None
+            and sel_out_exact < Fraction(str(float(min_outgoing_target_fraction))) * total_exact
+        ):
+            return SolverProofStatus.INFEASIBLE, [], elapsed
+
     return final_status, selected, elapsed
 
 
@@ -1202,11 +1229,17 @@ def run_optimize(request: OptimizeRequest) -> OptimizeResponse:
         request.plan.required_fields,
     )
 
+    pos_pairs = [(e, w) for e, w in zip(events, event_weights, strict=True) if w > 0.0]
+    if not pos_pairs:
+        raise ValueError("Sum of event weights must be finite and strictly positive")
+    scarcity_events = [e for e, _ in pos_pairs]
+    scarcity_weights = [w for _, w in pos_pairs]
+
     s_bound = compute_scarcity_bound(
         geometry=request.geometry,
         max_copies_by_field=caps_by_field,
-        events=events,
-        weights=event_weights,
+        events=scarcity_events,
+        weights=scarcity_weights,
         target_joint_fraction=request.plan.target_joint_fraction,
     )
     obj = request.objective_override or request.plan.objective_mode
@@ -1288,7 +1321,9 @@ def run_optimize(request: OptimizeRequest) -> OptimizeResponse:
         instances=selected_insts,
         process_profile=request.process_profile,
     )
-    delta = compute_design_delta(base_snap, cand_snap, request.plan, events=events)
+    delta = compute_design_delta(
+        base_snap, cand_snap, request.plan, events=events, event_weights=event_weights
+    )
     if not delta.accepted_under_floors:
         return OptimizeResponse(
             solver_status=SolverProofStatus.INFEASIBLE,
@@ -1378,11 +1413,17 @@ def run_budget(request: BudgetRequest) -> BudgetResponse:
         request.plan.required_fields,
     )
 
+    pos_pairs = [(e, w) for e, w in zip(events, event_weights, strict=True) if w > 0.0]
+    if not pos_pairs:
+        raise ValueError("Sum of event weights must be finite and strictly positive")
+    scarcity_events = [e for e, _ in pos_pairs]
+    scarcity_weights = [w for _, w in pos_pairs]
+
     s_bound = compute_scarcity_bound(
         geometry=request.geometry,
         max_copies_by_field=base_caps,
-        events=events,
-        weights=event_weights,
+        events=scarcity_events,
+        weights=scarcity_weights,
         target_joint_fraction=request.target_joint_fraction,
     )
     m_bound = compute_bipartite_singleton_bound(
