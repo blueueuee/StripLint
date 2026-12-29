@@ -525,6 +525,73 @@ def compute_triage_queue(
     ]
 
 
+def _resolve_primary_events_raw(
+    geometry: StripGeometry,
+    plan: AuditPlan,
+) -> tuple[list[SeparationEventSpec], list[float], bool]:
+    """Resolve primary event list, composed Horvitz-Thompson weights, and sampled flag."""
+    _validate_plan_inputs(plan)
+    mode = route_execution_mode(geometry, plan.execution_mode, plan.limits)
+    active_pops = (
+        [PopulationProfile.RECTANGULAR]
+        if mode == ExecutionMode.RECTANGULAR
+        else list(plan.populations)
+    )
+    primary_pop = next(
+        (
+            k
+            for k in (
+                PopulationProfile.ALL_CONNECTED,
+                PopulationProfile.RECTANGULAR,
+                PopulationProfile.CONNECTED_STOCK,
+            )
+            if k in active_pops
+        ),
+        active_pops[0],
+    )
+    if primary_pop == PopulationProfile.RECTANGULAR:
+        ev_list = enumerate_rectangular_events(geometry)
+        weights = [plan.event_weights.get(ev.event_id, 1.0) for ev in ev_list]
+        return ev_list, weights, False
+
+    cap = (
+        plan.limits.max_events_interactive
+        if mode in (ExecutionMode.SAMPLED, ExecutionMode.STREAMED)
+        else None
+    )
+    all_conn = enumerate_connected_events(geometry, max_events=cap)
+    base_ev = (
+        filter_connected_stock(all_conn)
+        if primary_pop == PopulationProfile.CONNECTED_STOCK
+        else all_conn
+    )
+    if mode == ExecutionMode.SAMPLED:
+        target_n = plan.sampling_size or min(500, plan.limits.max_events_interactive, len(base_ev))
+        strat = sample_events_stratified(
+            base_ev,
+            target_sample_size=target_n,
+            seed=plan.sampling_seed or 42,
+            protected_event_ids=set(plan.baseline_floors.pinned_event_ids),
+        )
+        ev_list = [s.event for s in strat]
+        weights = [s.weight * plan.event_weights.get(s.event.event_id, 1.0) for s in strat]
+        return ev_list, weights, True
+
+    weights = [plan.event_weights.get(ev.event_id, 1.0) for ev in base_ev]
+    return base_ev, weights, False
+
+
+def resolve_primary_events_and_weights(
+    geometry: StripGeometry,
+    plan: AuditPlan,
+) -> tuple[list[SeparationEventSpec], list[float], bool]:
+    """Resolve and validate primary bounded events and Horvitz-Thompson composed weights (Report p. 29)."""
+    ev_list, weights, sampled = _resolve_primary_events_raw(geometry, plan)
+    if ev_list:
+        _validate_nonnegative_weights(weights)
+    return ev_list, weights, sampled
+
+
 def compute_design_delta(
     baseline: DesignSnapshot,
     candidate: DesignSnapshot,
@@ -535,6 +602,7 @@ def compute_design_delta(
 ) -> DesignDelta:
     """Compare baseline and candidate on identical frozen events & check baseline protections (Report pp. 17, 26)."""
     _validate_plan_inputs(plan)
+    sampled = False
     if events is not None:
         ev_list = list(events)
         weights = (
@@ -542,63 +610,14 @@ def compute_design_delta(
             if event_weights is not None
             else [plan.event_weights.get(ev.event_id, 1.0) for ev in ev_list]
         )
+    elif event_weights is None:
+        ev_list, weights, sampled = resolve_primary_events_and_weights(baseline.geometry, plan)
     else:
-        mode = route_execution_mode(baseline.geometry, plan.execution_mode, plan.limits)
-        active_pops = (
-            [PopulationProfile.RECTANGULAR]
-            if mode == ExecutionMode.RECTANGULAR
-            else list(plan.populations)
-        )
-        primary_pop = next(
-            (
-                k
-                for k in (
-                    PopulationProfile.ALL_CONNECTED,
-                    PopulationProfile.RECTANGULAR,
-                    PopulationProfile.CONNECTED_STOCK,
-                )
-                if k in active_pops
-            ),
-            active_pops[0],
-        )
-        if primary_pop == PopulationProfile.RECTANGULAR:
-            ev_list = enumerate_rectangular_events(baseline.geometry)
-            weights = (
-                list(event_weights)
-                if event_weights is not None
-                else [plan.event_weights.get(ev.event_id, 1.0) for ev in ev_list]
-            )
-        else:
-            cap = (
-                plan.limits.max_events_interactive
-                if mode in (ExecutionMode.SAMPLED, ExecutionMode.STREAMED)
-                else None
-            )
-            all_conn = enumerate_connected_events(baseline.geometry, max_events=cap)
-            base_ev = (
-                filter_connected_stock(all_conn)
-                if primary_pop == PopulationProfile.CONNECTED_STOCK
-                else all_conn
-            )
-            if mode == ExecutionMode.SAMPLED and event_weights is None:
-                target_n = plan.sampling_size or min(
-                    500, plan.limits.max_events_interactive, len(base_ev)
-                )
-                strat = sample_events_stratified(
-                    base_ev,
-                    target_sample_size=target_n,
-                    seed=plan.sampling_seed or 42,
-                    protected_event_ids=set(plan.baseline_floors.pinned_event_ids),
-                )
-                ev_list = [s.event for s in strat]
-                weights = [s.weight for s in strat]
-            else:
-                ev_list = base_ev
-                weights = (
-                    list(event_weights)
-                    if event_weights is not None
-                    else [plan.event_weights.get(ev.event_id, 1.0) for ev in ev_list]
-                )
+        ev_list, _, sampled = _resolve_primary_events_raw(baseline.geometry, plan)
+        weights = list(event_weights)
+
+    if ev_list:
+        _validate_nonnegative_weights(weights)
 
     cache_base = _PieceEvaluatorCache(
         baseline.geometry,
@@ -616,10 +635,20 @@ def compute_design_delta(
     )
 
     sum_base, out_base, joint_base, _ = _summarize_population(
-        PopulationProfile.ALL_CONNECTED, ev_list, weights, plan.joint_scenarios, cache_base
+        PopulationProfile.ALL_CONNECTED,
+        ev_list,
+        weights,
+        plan.joint_scenarios,
+        cache_base,
+        sampled=sampled,
     )
     sum_cand, out_cand, joint_cand, _ = _summarize_population(
-        PopulationProfile.ALL_CONNECTED, ev_list, weights, plan.joint_scenarios, cache_cand
+        PopulationProfile.ALL_CONNECTED,
+        ev_list,
+        weights,
+        plan.joint_scenarios,
+        cache_cand,
+        sampled=sampled,
     )
 
     out_lost = sorted(eid for eid, b in out_base.items() if b and not out_cand.get(eid, False))
@@ -739,6 +768,8 @@ def run_audit(request: AuditRequest) -> AuditResponse:
         if pop == PopulationProfile.RECTANGULAR:
             ev_list = enumerate_rectangular_events(request.geometry)
             weights = [request.plan.event_weights.get(e.event_id, 1.0) for e in ev_list]
+            if ev_list:
+                _validate_nonnegative_weights(weights)
             pop_sampled = False
         elif pop in (PopulationProfile.ALL_CONNECTED, PopulationProfile.CONNECTED_STOCK):
             if all_conn_events is None:
@@ -764,11 +795,17 @@ def run_audit(request: AuditRequest) -> AuditResponse:
                     protected_event_ids=set(request.plan.baseline_floors.pinned_event_ids),
                 )
                 ev_list = [s.event for s in strat]
-                weights = [s.weight for s in strat]
+                weights = [
+                    s.weight * request.plan.event_weights.get(s.event.event_id, 1.0) for s in strat
+                ]
+                if ev_list:
+                    _validate_nonnegative_weights(weights)
                 pop_sampled = True
             else:
                 ev_list = base_ev
                 weights = [request.plan.event_weights.get(e.event_id, 1.0) for e in ev_list]
+                if ev_list:
+                    _validate_nonnegative_weights(weights)
                 pop_sampled = False
         else:
             continue

@@ -19,6 +19,7 @@ from backend.engine.audit import (
     _validate_plan_inputs,
     compute_design_delta,
     exact_weighted_score,
+    resolve_primary_events_and_weights,
     run_audit,
 )
 from backend.engine.bounds import compute_bipartite_singleton_bound, compute_scarcity_bound
@@ -38,9 +39,6 @@ from backend.engine.topology import (
     SeparationEventSpec,
     enumerate_connected_events,
     enumerate_rectangular_events,
-    filter_connected_stock,
-    route_execution_mode,
-    sample_events_stratified,
 )
 from backend.engine.verifier import verify_candidate_independently
 from shared.schemas import (
@@ -52,7 +50,6 @@ from shared.schemas import (
     BudgetResponse,
     ComponentRole,
     DesignSnapshot,
-    ExecutionMode,
     FieldType,
     Instance,
     LayerType,
@@ -165,50 +162,9 @@ def _resolve_frozen_events_and_weights(
     geometry: StripGeometry,
     plan: AuditPlan,
 ) -> tuple[list[SeparationEventSpec], list[float]]:
-    """Resolve primary bounded event list & weights matching run_audit (Report p. 29)."""
-    mode = route_execution_mode(geometry, plan.execution_mode, plan.limits)
-    active_pops = (
-        [PopulationProfile.RECTANGULAR]
-        if mode == ExecutionMode.RECTANGULAR
-        else list(plan.populations)
-    )
-    primary_pop = next(
-        (
-            k
-            for k in (
-                PopulationProfile.ALL_CONNECTED,
-                PopulationProfile.RECTANGULAR,
-                PopulationProfile.CONNECTED_STOCK,
-            )
-            if k in active_pops
-        ),
-        active_pops[0],
-    )
-    if primary_pop == PopulationProfile.RECTANGULAR:
-        ev_list = enumerate_rectangular_events(geometry)
-        return ev_list, [plan.event_weights.get(e.event_id, 1.0) for e in ev_list]
-
-    cap = (
-        plan.limits.max_events_interactive
-        if mode in (ExecutionMode.SAMPLED, ExecutionMode.STREAMED)
-        else None
-    )
-    all_conn = enumerate_connected_events(geometry, max_events=cap)
-    base_ev = (
-        filter_connected_stock(all_conn)
-        if primary_pop == PopulationProfile.CONNECTED_STOCK
-        else all_conn
-    )
-    if mode == ExecutionMode.SAMPLED:
-        target_n = plan.sampling_size or min(500, plan.limits.max_events_interactive, len(base_ev))
-        strat = sample_events_stratified(
-            base_ev,
-            target_sample_size=target_n,
-            seed=plan.sampling_seed or 42,
-            protected_event_ids=set(plan.baseline_floors.pinned_event_ids),
-        )
-        return [s.event for s in strat], [s.weight for s in strat]
-    return base_ev, [plan.event_weights.get(e.event_id, 1.0) for e in base_ev]
+    """Resolve primary bounded event list & composed HT weights matching run_audit (Report p. 29)."""
+    events, weights, _ = resolve_primary_events_and_weights(geometry, plan)
+    return events, weights
 
 
 def _resolve_frozen_events(geometry: StripGeometry, plan: AuditPlan) -> list[SeparationEventSpec]:

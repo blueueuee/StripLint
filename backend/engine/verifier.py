@@ -297,10 +297,33 @@ def verify_candidate_independently(
                         protected_event_ids=set(plan.baseline_floors.pinned_event_ids),
                     )
                     ev_list = [s.event for s in strat]
-                    weights = [s.weight for s in strat]
+                    weights = [
+                        s.weight * plan.event_weights.get(s.event.event_id, 1.0) for s in strat
+                    ]
                 else:
                     ev_list = base_ev
                     weights = [plan.event_weights.get(e.event_id, 1.0) for e in ev_list]
+            if event_weights is not None:
+                weights = list(event_weights)
+
+        # Independently validate finite non-negative weights with strictly positive total
+        weight_fracs: list[Fraction] = []
+        if ev_list:
+            if len(weights) != len(ev_list):
+                raise ValueError(
+                    f"events length ({len(ev_list)}) != weights length ({len(weights)})"
+                )
+            for w in weights:
+                if isinstance(w, bool) or not math.isfinite(w) or w < 0.0:
+                    raise ValueError(
+                        f"All event weights must be finite and non-negative, got {w!r}"
+                    )
+                weight_fracs.append(Fraction(str(float(w))))
+            total_w = sum(weight_fracs, Fraction(0))
+            if total_w <= 0:
+                raise ValueError("Sum of event weights must be finite and strictly positive")
+        else:
+            total_w = Fraction(0)
 
         cand_cache = _PieceEvaluatorCache(
             geometry=geometry,
@@ -340,17 +363,6 @@ def verify_candidate_independently(
             )
             floors = plan.baseline_floors
             # Compute exact Fraction weighted scores directly & independently of CP-SAT int scaling
-            weight_fracs: list[Fraction] = []
-            for w in weights:
-                if isinstance(w, bool) or not math.isfinite(w) or w < 0.0:
-                    raise ValueError(
-                        f"All event weights must be finite and non-negative, got {w!r}"
-                    )
-                weight_fracs.append(Fraction(str(float(w))))
-            total_w = sum(weight_fracs, Fraction(0))
-            if total_w <= 0:
-                raise ValueError("Sum of event weights must be finite and strictly positive")
-
             base_out_w = sum(
                 (
                     fw
