@@ -34,13 +34,16 @@ from backend.vision.geometry import (
     invert_transform,
     verify_transform_round_trip,
 )
+from backend.vision.ocr_evidence import is_incomplete_fragment_text
 from backend.vision.pocket_geometry import (
     DIHEDRAL_TRANSFORMS,
     DihedralTransform,
     PartitionValidationResult,
+    PocketProposal,
     PocketSource,
     apply_dihedral_transform_point,
     build_clipped_voronoi_partition,
+    project_pockets_to_foil,
     validate_partition_topology,
 )
 from backend.vision.types import VisionValidationReport
@@ -142,6 +145,10 @@ class PocketConfirmationItem(BaseModel):
     source: PocketSource = "multi_cue_cv"
     ambiguous: bool = False
     confirmed: bool = False
+    shape_kind: Literal["circle", "ellipse", "oblong", "rounded_rect", "irregular"] = "ellipse"
+    contour_points_front_px: list[tuple[float, float]] = Field(default_factory=list)
+    contour_points_norm: list[tuple[float, float]] = Field(default_factory=list)
+    size_discrepancy_flagged: bool = False
 
 
 class PocketProposalsSection(BaseModel):
@@ -491,6 +498,15 @@ def _check_confirmation_completeness(
                 f"instance {item.instance_id!r} observation_state={item.observation_state.value!r} "
                 "must have non-empty raw text"
             )
+        if (
+            item.observation_state == ObservationState.VISIBLE
+            and item.review_state != ReviewState.REJECTED
+            and is_incomplete_fragment_text(item.raw, "visible", None)
+        ):
+            errors.append(
+                f"instance {item.instance_id!r} raw={item.raw!r} is an incomplete fragment "
+                "and cannot be confirmed as observation_state='visible' complete identity"
+            )
 
     unknown_ids = sorted(seen_ids - source_ids)
     omitted_ids = sorted(source_ids - seen_ids)
@@ -693,6 +709,36 @@ def validate_and_apply_reviewer_confirmation(
         cells = list(cell_sec.cells)
         seams = list(cell_sec.seam_polylines)
 
+    # Stage 5: When pocket contour polygons are supplied, project full cavity polygons into
+    # foil_rectified space, validate registration, and enforce cavity-aware cut checks.
+    cavity_polygons: list[Polygon2D] | None = None
+    if any(len(p.contour_points_norm) >= 3 for p in bundle.pocket_proposals.items):
+        pocket_models = [
+            PocketProposal.model_validate(p.model_dump()) for p in bundle.pocket_proposals.items
+        ]
+        raw_fsize = bundle.pocket_proposals.front_rectified_size_px
+        front_size = (
+            (float(raw_fsize[0]), float(raw_fsize[1]))
+            if (len(raw_fsize) == 2 and raw_fsize[0] > 0 and raw_fsize[1] > 0)
+            else (float(out_w), float(out_h))
+        )
+        try:
+            projected_pockets, reg_val = project_pockets_to_foil(
+                pocket_models,
+                front_size,
+                foil_sec.corners_tl_tr_br_bl_px,
+                selected_transform,
+            )
+        except CoordinateMappingError as exc:
+            raise ReviewerWorkflowError(f"Cavity polygon registration failed: {exc}") from exc
+        if not reg_val.valid:
+            raise ReviewerWorkflowError(
+                "Front-to-foil cavity registration validation failed: " + "; ".join(reg_val.errors)
+            )
+        cavity_polygons = [
+            Polygon2D.model_validate(item["polygon_foil_rectified"]) for item in projected_pockets
+        ]
+
     # Section 6: Partition topology validation BEFORE StripGeometry construction
     topo_val = validate_partition_topology(
         cells,
@@ -700,6 +746,7 @@ def validate_and_apply_reviewer_confirmation(
         outline_poly,
         revision=child_revision,
         pocket_centers_xy=transformed_centers,
+        cavity_polygons=cavity_polygons,
     )
     if not topo_val.valid:
         raise ReviewerWorkflowError(

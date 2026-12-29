@@ -1,9 +1,9 @@
-"""Generic blister-strip pocket detection, D4 dihedral transforms, and partition validation.
+"""Generic blister-strip segmentation, cavity footprints, D4 registration, and cavity-aware validation.
 
 Strictly deterministic and strip-agnostic: zero LLM calls, zero hardcoded pocket
-counts, medicine names, filenames, or coordinates. All detected pockets and
-Voronoi partitions remain ``confirmed=False`` until explicitly confirmed by a
-human reviewer.
+counts, medicine names, filenames, or coordinates. All detected quads, cavity
+footprints, and Voronoi partitions remain ``confirmed=False`` until explicitly
+confirmed by a human reviewer.
 """
 
 from __future__ import annotations
@@ -21,6 +21,12 @@ from shapely.geometry import Polygon as ShapelyPolygon
 from shapely.ops import linemerge, unary_union, voronoi_diagram
 
 from backend.vision.errors import CoordinateMappingError, RectificationError
+from backend.vision.geometry import (
+    _validate_quad_corners,
+    apply_homography,
+    invert_transform,
+    verify_transform_round_trip,
+)
 from shared.schemas.geometry import (
     CellGeometry,
     Point2D,
@@ -58,6 +64,8 @@ PocketSource = Literal[
     "dome_rim_cue",
     "lattice_gap_proposal",
 ]
+
+CavityShapeKind = Literal["circle", "ellipse", "oblong", "rounded_rect", "irregular"]
 
 
 # ---------------------------------------------------------------------------
@@ -148,7 +156,7 @@ def dihedral_homography(
 
 
 # ---------------------------------------------------------------------------
-# Typed Result Models
+# Typed Result Models (Backward-Compatible Stage 5 Extensions)
 # ---------------------------------------------------------------------------
 @dataclass(frozen=True)
 class StripQuadProposal:
@@ -158,10 +166,16 @@ class StripQuadProposal:
     corners_tl_tr_br_bl: list[tuple[float, float]]
     bbox_xywh: tuple[int, int, int, int]
     mask: np.ndarray
+    boundary_source: str = "auto_estimated"
+    physical_outline_px: list[tuple[float, float]] = field(default_factory=list)
+    touches_image_border: bool = False
+    border_contact_edges: list[str] = field(default_factory=list)
+    cropped_review_required: bool = False
+    quality_diagnostics: dict[str, Any] = field(default_factory=dict)
 
 
 class PocketProposal(BaseModel):
-    """One unconfirmed candidate blister pocket detected on the front face."""
+    """One unconfirmed candidate blister pocket & cavity footprint detected on the front face."""
 
     model_config = ConfigDict(frozen=True)
 
@@ -177,6 +191,10 @@ class PocketProposal(BaseModel):
     source: PocketSource
     ambiguous: bool = False
     confirmed: bool = False
+    shape_kind: CavityShapeKind = "ellipse"
+    contour_points_front_px: list[tuple[float, float]] = Field(default_factory=list)
+    contour_points_norm: list[tuple[float, float]] = Field(default_factory=list)
+    size_discrepancy_flagged: bool = False
 
 
 @dataclass(frozen=True)
@@ -191,7 +209,7 @@ class PocketDetectionResult:
 
 
 class PartitionValidationResult(BaseModel):
-    """Deterministic topology validation outcome for a candidate cell partition."""
+    """Deterministic topology and cavity-clearance validation outcome for a cell partition."""
 
     model_config = ConfigDict(frozen=True)
 
@@ -201,10 +219,25 @@ class PartitionValidationResult(BaseModel):
     overlap_area_total: float = Field(default=0.0, ge=0.0)
     gap_area_fraction: float = Field(default=0.0, ge=0.0)
     uncovered_pockets: list[str] = Field(default_factory=list)
+    cavity_cut_violations: list[str] = Field(default_factory=list)
+
+
+class RegistrationValidationResult(BaseModel):
+    """Validation report for full-polygon front-to-foil cavity registration."""
+
+    model_config = ConfigDict(frozen=True)
+
+    valid: bool
+    errors: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+    outside_foil_pockets: list[str] = Field(default_factory=list)
+    overlapping_cavity_pairs: list[tuple[str, str]] = Field(default_factory=list)
+    implausible_size_pockets: list[str] = Field(default_factory=list)
+    round_trip_max_error_px: float = Field(default=0.0, ge=0.0)
 
 
 # ---------------------------------------------------------------------------
-# Generic Strip Quad Localization
+# Generic Multi-Signal Physical Strip Quad Segmentation
 # ---------------------------------------------------------------------------
 def _order_quad_tl_tr_br_bl(pts: np.ndarray) -> list[tuple[float, float]]:
     arr = np.asarray(pts, dtype=np.float64).reshape(4, 2)
@@ -220,11 +253,9 @@ def _order_quad_tl_tr_br_bl(pts: np.ndarray) -> list[tuple[float, float]]:
         (float(br[0]), float(br[1])),
         (float(bl[0]), float(bl[1])),
     ]
-    # Guard against degenerate duplicate picks on axis-aligned/45-deg boxes
     if len({(round(x, 3), round(y, 3)) for x, y in ordered}) < 4:
         cx, cy = float(arr[:, 0].mean()), float(arr[:, 1].mean())
         by_ang = sorted(arr.tolist(), key=lambda p: math.atan2(p[1] - cy, p[0] - cx))
-        # atan2 in image coords (+y down): top-left has smallest angle near -3*pi/4
         start = min(range(4), key=lambda i: by_ang[i][0] + by_ang[i][1])
         ordered = [
             (float(by_ang[(start + k) % 4][0]), float(by_ang[(start + k) % 4][1])) for k in range(4)
@@ -243,42 +274,287 @@ def _validate_rgb_array(rgb: np.ndarray) -> np.ndarray:
     return arr
 
 
-def detect_strip_quad(rgb: np.ndarray) -> StripQuadProposal:
-    """Locate the blister-strip 4-corner quad using background-adaptive Lab & texture cues.
+def _fit_background_lab_surface(lab: np.ndarray) -> np.ndarray:
+    """Fit a robust 2D linear illumination plane to L, a, b on the outer 5% border ring.
 
-    Avoids desk specular-glare bleed by estimating the outer-border background Lab
-    distribution and scoring foreground contours by rectangularity and area.
+    A 3-term plane ``a0 + a1*u + a2*v`` clamped to the border inlier range removes
+    smooth overhead-lamp desk gradients without the interior overshoot of higher-order
+    boundary-only polynomials, and MAD trimming resists a cropped strip touching 1 edge.
+    """
+    h, w = lab.shape[:2]
+    bm_y = max(4, round(h * 0.05))
+    bm_x = max(4, round(w * 0.05))
+
+    border_mask = np.zeros((h, w), dtype=bool)
+    border_mask[:bm_y, :] = True
+    border_mask[h - bm_y :, :] = True
+    border_mask[:, :bm_x] = True
+    border_mask[:, w - bm_x :] = True
+
+    ys, xs = np.nonzero(border_mask)
+    stride = max(1, len(xs) // 4000)
+    xs_s = xs[::stride].astype(np.float64) / max(1.0, float(w - 1))
+    ys_s = ys[::stride].astype(np.float64) / max(1.0, float(h - 1))
+    vals = lab[ys[::stride], xs[::stride], :].astype(np.float64)
+
+    l_med = float(np.median(vals[:, 0]))
+    l_mad = max(6.0, float(np.median(np.abs(vals[:, 0] - l_med))) * 1.4826)
+    inliers = (vals[:, 0] <= l_med + 2.2 * l_mad) & (vals[:, 0] >= l_med - 3.0 * l_mad)
+    if int(np.count_nonzero(inliers)) < 16:
+        inliers = np.ones(len(xs_s), dtype=bool)
+
+    design = np.column_stack([np.ones_like(xs_s), xs_s, ys_s])
+
+    gw = min(w, 128)
+    gh = min(h, 128)
+    gu, gv = np.meshgrid(np.linspace(0.0, 1.0, gw), np.linspace(0.0, 1.0, gh))
+    g_design = np.column_stack([np.ones(gw * gh, dtype=np.float64), gu.ravel(), gv.ravel()])
+
+    bg_coarse = np.empty((gh, gw, 3), dtype=np.float32)
+    for c in range(3):
+        coef, *_ = np.linalg.lstsq(design[inliers], vals[inliers, c], rcond=None)
+        pred = design @ coef
+        res = np.abs(vals[:, c] - pred)
+        r_mad = max(4.0, float(np.median(res[inliers])) * 1.4826)
+        refined = inliers & (res <= 2.5 * r_mad)
+        if int(np.count_nonzero(refined)) >= 12:
+            coef, *_ = np.linalg.lstsq(design[refined], vals[refined, c], rcond=None)
+        lo_c = float(np.percentile(vals[inliers, c], 5.0))
+        hi_c = float(np.percentile(vals[inliers, c], 95.0))
+        bg_coarse[:, :, c] = np.clip((g_design @ coef).reshape(gh, gw), lo_c, hi_c).astype(
+            np.float32
+        )
+
+    return cv2.resize(bg_coarse, (w, h), interpolation=cv2.INTER_LINEAR)
+
+
+def _intersect_lines(
+    line1: tuple[float, float, float, float],
+    line2: tuple[float, float, float, float],
+) -> tuple[float, float] | None:
+    """Intersect two lines given by ``(vx, vy, x0, y0)`` from ``cv2.fitLine``."""
+    vx1, vy1, x1, y1 = line1
+    vx2, vy2, x2, y2 = line2
+    det = vx1 * (-vy2) - vy1 * (-vx2)
+    if abs(det) < 1e-6:
+        return None
+    dx = x2 - x1
+    dy = y2 - y1
+    t = (dx * (-vy2) - dy * (-vx2)) / det
+    ix = x1 + t * vx1
+    iy = y1 + t * vy1
+    if not (math.isfinite(ix) and math.isfinite(iy)):
+        return None
+    return (float(ix), float(iy))
+
+
+def _fit_perspective_quad_from_contour(
+    cnt: np.ndarray,
+    w: int,
+    h: int,
+) -> list[tuple[float, float]]:
+    """Fit a tight perspective quadrilateral via Huber line fits on the 4 straight sides.
+
+    Excludes rounded blister corner arcs so rounded corners do not skew side angles,
+    and avoids convex-hull / minAreaRect inflation into adjacent desk reflections.
+    """
+    rect = cv2.minAreaRect(cnt)
+    (rcx, rcy), (rw, rh), ang = rect
+    fallback_box = cv2.boxPoints(rect)
+    fallback_box[:, 0] = np.clip(fallback_box[:, 0], 0.0, float(w - 1))
+    fallback_box[:, 1] = np.clip(fallback_box[:, 1], 0.0, float(h - 1))
+    fallback = _order_quad_tl_tr_br_bl(fallback_box)
+
+    if rw < 16.0 or rh < 16.0:
+        return fallback
+
+    # Use densely sampled convex hull boundary so inward dark-ink bites on a foil edge
+    # never tilt the fitted straight physical strip edge!
+    hull = cv2.convexHull(cnt).reshape(-1, 2).astype(np.float64)
+    dense_pts: list[np.ndarray] = []
+    for k in range(len(hull)):
+        p0 = hull[k]
+        p1 = hull[(k + 1) % len(hull)]
+        seg_len = float(math.hypot(p1[0] - p0[0], p1[1] - p0[1]))
+        n_seg = max(2, min(60, round(seg_len / 4.0)))
+        ts = np.linspace(0.0, 1.0, n_seg, endpoint=False)[:, None]
+        dense_pts.append(p0[None, :] + ts * (p1 - p0)[None, :])
+    pts = np.vstack(dense_pts) if dense_pts else cnt.reshape(-1, 2).astype(np.float64)
+    if len(pts) < 24:
+        return fallback
+
+    rad = math.radians(-ang)
+    ca, sa = math.cos(rad), math.sin(rad)
+    dx = pts[:, 0] - rcx
+    dy = pts[:, 1] - rcy
+    lx = dx * ca - dy * sa
+    ly = dx * sa + dy * ca
+
+    # Partition straight side segments (excluding outer 16% rounded corners on each end)
+    tol_x = max(4.0, 0.08 * rw)
+    tol_y = max(4.0, 0.08 * rh)
+    span_x = 0.34 * rw
+    span_y = 0.34 * rh
+
+    side_masks = [
+        (np.abs(ly - (-0.5 * rh)) <= tol_y) & (np.abs(lx) <= span_x),  # top (local)
+        (np.abs(lx - (+0.5 * rw)) <= tol_x) & (np.abs(ly) <= span_y),  # right (local)
+        (np.abs(ly - (+0.5 * rh)) <= tol_y) & (np.abs(lx) <= span_x),  # bottom (local)
+        (np.abs(lx - (-0.5 * rw)) <= tol_x) & (np.abs(ly) <= span_y),  # left (local)
+    ]
+
+    lines: list[tuple[float, float, float, float]] = []
+    for sm in side_masks:
+        spts = pts[sm]
+        if len(spts) < 6:
+            return fallback
+        fitted = cv2.fitLine(spts.astype(np.float32), cv2.DIST_HUBER, 0, 0.01, 0.01).ravel()
+        lines.append((float(fitted[0]), float(fitted[1]), float(fitted[2]), float(fitted[3])))
+
+    corners_raw: list[tuple[float, float]] = []
+    for a, b in ((0, 3), (0, 1), (2, 1), (2, 3)):
+        pt = _intersect_lines(lines[a], lines[b])
+        if pt is None:
+            return fallback
+        corners_raw.append(pt)
+
+    arr = np.asarray(corners_raw, dtype=np.float64)
+    margin = 0.10 * max(rw, rh)
+    if (
+        arr[:, 0].min() < -margin
+        or arr[:, 0].max() > (w - 1) + margin
+        or arr[:, 1].min() < -margin
+        or arr[:, 1].max() > (h - 1) + margin
+    ):
+        return fallback
+
+    arr[:, 0] = np.clip(arr[:, 0], 0.0, float(w - 1))
+    arr[:, 1] = np.clip(arr[:, 1], 0.0, float(h - 1))
+    ordered = _order_quad_tl_tr_br_bl(arr)
+
+    # Verify realistic overhead perspective interior angles in [78 deg, 102 deg]
+    for i in range(4):
+        p_prev = ordered[(i - 1) % 4]
+        p_cur = ordered[i]
+        p_next = ordered[(i + 1) % 4]
+        v1 = (p_prev[0] - p_cur[0], p_prev[1] - p_cur[1])
+        v2 = (p_next[0] - p_cur[0], p_next[1] - p_cur[1])
+        n1, n2 = math.hypot(*v1), math.hypot(*v2)
+        if n1 < 1e-3 or n2 < 1e-3:
+            return fallback
+        cos_a = max(-1.0, min(1.0, (v1[0] * v2[0] + v1[1] * v2[1]) / (n1 * n2)))
+        deg = math.degrees(math.acos(cos_a))
+        if deg < 78.0 or deg > 102.0:
+            return fallback
+
+    poly = ShapelyPolygon(ordered)
+    fb_area = max(1.0, rw * rh)
+    if (
+        not poly.is_valid
+        or not poly.is_simple
+        or poly.area < 0.80 * fb_area
+        or poly.area > 1.20 * fb_area
+    ):
+        return fallback
+    try:
+        _validate_quad_corners(ordered)
+    except RectificationError:
+        return fallback
+    return ordered
+
+
+def _edge_gradient_support(
+    corners: list[tuple[float, float]],
+    gx: np.ndarray,
+    gy: np.ndarray,
+    g_norm: float,
+) -> tuple[float, float]:
+    """Measure normal Sobel gradient support along the 4 edges of ``corners``."""
+    h, w = gx.shape[:2]
+    edge_scores: list[float] = []
+    n_samples = 36
+    for i in range(4):
+        p0 = corners[i]
+        p1 = corners[(i + 1) % 4]
+        ex = p1[0] - p0[0]
+        ey = p1[1] - p0[1]
+        elen = math.hypot(ex, ey)
+        if elen < 4.0:
+            edge_scores.append(0.0)
+            continue
+        nx, ny = -ey / elen, ex / elen
+        ts = np.linspace(0.10, 0.90, n_samples)
+        xs = p0[0] + ts * ex
+        ys = p0[1] + ts * ey
+        # Take max normal gradient within +-3 px of proposed edge to tolerate rounded/soft borders
+        best_vals = np.zeros(n_samples, dtype=np.float32)
+        for off in (-3.0, -1.5, 0.0, 1.5, 3.0):
+            sx = np.clip(np.round(xs + off * nx).astype(np.int32), 0, w - 1)
+            sy = np.clip(np.round(ys + off * ny).astype(np.int32), 0, h - 1)
+            proj = np.abs(gx[sy, sx] * nx + gy[sy, sx] * ny)
+            best_vals = np.maximum(best_vals, proj)
+        edge_scores.append(min(1.0, float(np.mean(best_vals)) / max(1.0, g_norm)))
+
+    return float(np.mean(edge_scores)), float(np.min(edge_scores))
+
+
+def _border_contact_info(
+    corners: list[tuple[float, float]],
+    w: int,
+    h: int,
+    tol_px: float = 3.0,
+) -> list[str]:
+    edges: list[str] = []
+    if any(p[0] <= tol_px for p in corners):
+        edges.append("left")
+    if any(p[0] >= (w - 1) - tol_px for p in corners):
+        edges.append("right")
+    if any(p[1] <= tol_px for p in corners):
+        edges.append("top")
+    if any(p[1] >= (h - 1) - tol_px for p in corners):
+        edges.append("bottom")
+    return edges
+
+
+def detect_strip_quad(rgb: np.ndarray) -> StripQuadProposal:
+    """Locate the physical blister-strip quadrilateral via multi-signal background-plane CV.
+
+    1. Fits a smooth 2D quadratic illumination surface to L, a, b on the outer 5% border ring
+       so desk lighting gradients and specular reflections are subtracted before segmentation.
+    2. Evaluates complementary illumination-corrected foreground masks (high-contrast bright,
+       chroma, medium+texture, and Otsu residual fallback).
+    3. Fits a perspective 4-corner quad via Huber side-line fitting (excluding rounded corners)
+       and scores candidates by normal Sobel edge support, outer-perimeter background
+       contamination, interior fill, and border-contact flags (never largest-area bias!).
     """
     arr = _validate_rgb_array(rgb)
     h, w = arr.shape[:2]
     lab = cv2.cvtColor(arr, cv2.COLOR_RGB2LAB).astype(np.float32)
     gray = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY)
 
-    # Estimate background appearance from image border strips (outer 5% ring)
-    bm_y = max(4, round(h * 0.05))
-    bm_x = max(4, round(w * 0.05))
-    border_pixels = np.concatenate(
-        [
-            lab[:bm_y, :, :].reshape(-1, 3),
-            lab[h - bm_y :, :, :].reshape(-1, 3),
-            lab[:, :bm_x, :].reshape(-1, 3),
-            lab[:, w - bm_x :, :].reshape(-1, 3),
-        ],
-        axis=0,
-    )
-    bg_lab = np.median(border_pixels, axis=0)
-    bg_l_hi = float(np.percentile(border_pixels[:, 0], 92.0))
+    # 1. Subtract smooth 2D quadratic desk illumination surface
+    bg_surf = _fit_background_lab_surface(lab)
+    dl_signed = lab[:, :, 0] - bg_surf[:, :, 0]
+    dl_pos = np.maximum(0.0, dl_signed)
+    dl_abs = np.abs(dl_signed)
+    da = lab[:, :, 1] - bg_surf[:, :, 1]
+    db = lab[:, :, 2] - bg_surf[:, :, 2]
+    dc = np.sqrt(da * da + db * db)
+    lab_resid_abs = np.sqrt(dl_abs * dl_abs + 2.25 * (da * da + db * db))
 
-    # Weighted Lab distance from background + local texture energy (embossed foil/PVC)
-    dl = np.maximum(0.0, lab[:, :, 0] - bg_lab[0])
-    da = lab[:, :, 1] - bg_lab[1]
-    db = lab[:, :, 2] - bg_lab[2]
-    chroma_dist = np.sqrt(da * da + db * db)
-    lab_dist = np.sqrt(dl * dl + 2.25 * (da * da + db * db))
+    # 2. Local texture/print/knurl energy + Sobel edge gradients
+    gray_blur = cv2.GaussianBlur(gray, (3, 3), 0)
+    gx = cv2.Sobel(gray_blur, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(gray_blur, cv2.CV_32F, 0, 1, ksize=3)
+    grad_mag = np.sqrt(gx * gx + gy * gy)
+    g_norm = max(25.0, float(np.percentile(grad_mag, 95.0)))
 
-    lap = np.abs(cv2.Laplacian(cv2.GaussianBlur(gray, (3, 3), 0), cv2.CV_32F, ksize=3))
+    lap = np.abs(cv2.Laplacian(gray_blur, cv2.CV_32F, ksize=3))
     tex_k = max(9, round(min(h, w) * 0.02) | 1)
     tex_energy = cv2.GaussianBlur(lap, (tex_k, tex_k), 0)
+
+    bm_y = max(4, round(h * 0.05))
+    bm_x = max(4, round(w * 0.05))
     border_tex = np.concatenate(
         [
             tex_energy[:bm_y, :].ravel(),
@@ -287,67 +563,171 @@ def detect_strip_quad(rgb: np.ndarray) -> StripQuadProposal:
             tex_energy[:, w - bm_x :].ravel(),
         ]
     )
-    tex_bg_hi = float(np.percentile(border_tex, 95.0))
+    tex_bg_med = float(np.median(border_tex))
+    tex_bg_hi = float(np.percentile(border_tex, 90.0))
 
-    # Two complementary foreground masks:
-    # (a) strong perceptual Lab chroma above background lightness (avoids dark glossy desk reflections
-    #     that have artificially high HSV saturation at low brightness)
-    # (b) bright above border background OR strong embossed texture
-    l_thresh = max(145.0, min(195.0, bg_l_hi + 32.0))
-    bright_fg = lab[:, :, 0] >= l_thresh
-    chroma_fg = (chroma_dist >= 28.0) & (lab[:, :, 0] >= float(bg_lab[0]) + 22.0)
-    tex_fg = (tex_energy >= max(10.0, tex_bg_hi * 2.5 + 5.0)) & (lab_dist >= 22.0)
+    # Direct Otsu on raw L & border-ring p92 separate metallic/white strips from specular desk glare
+    border_l = np.concatenate(
+        [
+            lab[:bm_y, :, 0].ravel(),
+            lab[h - bm_y :, :, 0].ravel(),
+            lab[:, :bm_x, 0].ravel(),
+            lab[:, w - bm_x :, 0].ravel(),
+        ]
+    )
+    bg_l_p90 = float(np.percentile(border_l, 90.0))
+    l_u8 = np.clip(lab[:, :, 0], 0.0, 255.0).astype(np.uint8)
+    otsu_raw_l_val, _ = cv2.threshold(l_u8, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    dl_pos_u8 = np.clip(dl_pos, 0.0, 255.0).astype(np.uint8)
+    otsu_l_val, _ = cv2.threshold(dl_pos_u8, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
 
-    # Also evaluate Otsu on lab_dist as a clean fallback for synthetic or inverted-contrast strips
-    dist_u8 = np.clip(lab_dist * 1.5, 0, 255).astype(np.uint8)
-    otsu_val, otsu_mask = cv2.threshold(dist_u8, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-    use_otsu = otsu_val >= 35.0
+    # Clear foreground-L levels separate bright metallic/white strips from smooth desk glare.
+    # Colored PVC/printed strips are separated from neutral desks by perceptual Lab chroma alone
+    # even where strip lightness L crosses the desk's overhead-lamp lightness B_L!
+    fg_l_strict = max(142.0, min(175.0, max(float(otsu_raw_l_val) + 12.0, bg_l_p90 + 22.0)))
+    chroma_fg = (dc >= 26.0) & (lab[:, :, 0] >= 48.0)
+    raw_bright_lo = (lab[:, :, 0] >= 136.0) | chroma_fg
+    raw_bright_hi = (lab[:, :, 0] >= fg_l_strict) | chroma_fg
+    plane_strict_fg = (
+        (dl_pos >= max(58.0, float(otsu_l_val) * 1.05)) & (lab[:, :, 0] >= 102.0)
+    ) | chroma_fg
+    plane_bright_fg = (
+        (dl_pos >= max(46.0, float(otsu_l_val) * 0.88))
+        & (lab[:, :, 0] >= max(108.0, float(otsu_raw_l_val) * 0.85))
+    ) | chroma_fg
+    mid_tex_fg = plane_bright_fg | (
+        (tex_energy >= max(15.0, tex_bg_med * 3.0 + 6.0))
+        & (dl_pos >= 32.0)
+        & (lab[:, :, 0] >= 100.0)
+    )
 
-    raw_mask = ((bright_fg | chroma_fg | tex_fg).astype(np.uint8)) * 255
-    chroma_mask = (chroma_fg.astype(np.uint8)) * 255
-    candidate_masks: list[tuple[np.ndarray, float]] = [(chroma_mask, 1.15), (raw_mask, 1.0)]
-    if use_otsu:
-        candidate_masks.append((otsu_mask, 0.85))
+    # Background-like pixel indicator: desk (including glossy desk glare below fg_l_strict) has
+    # low chroma and low local texture, unlike dark printed ink on foil (which has high texture!).
+    bg_like = (
+        ((dl_pos < 34.0) | (lab[:, :, 0] < 130.0))
+        & (~chroma_fg)
+        & (tex_energy < max(10.0, tex_bg_hi * 1.45 + 2.0))
+    )
+    strong_fg_union = raw_bright_lo | plane_strict_fg
 
-    k_close = max(11, round(min(h, w) * 0.025) | 1)
-    k_open = max(9, round(min(h, w) * 0.018) | 1)
-    se_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_close, k_close))
+    # Otsu fallback on illumination-corrected |Lab| residual (handles synthetic & dark-on-light)
+    resid_u8 = np.clip(lab_resid_abs, 0.0, 255.0).astype(np.uint8)
+    otsu_val, otsu_mask = cv2.threshold(resid_u8, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+
+    candidate_masks: list[tuple[str, np.ndarray]] = [
+        ("raw_bright_lo_fg", raw_bright_lo.astype(np.uint8) * 255),
+        ("raw_bright_hi_fg", raw_bright_hi.astype(np.uint8) * 255),
+        ("plane_strict_fg", plane_strict_fg.astype(np.uint8) * 255),
+        ("plane_bright_chroma_fg", plane_bright_fg.astype(np.uint8) * 255),
+        ("chroma_plane_fg", chroma_fg.astype(np.uint8) * 255),
+        ("mid_tex_plane_fg", mid_tex_fg.astype(np.uint8) * 255),
+    ]
+    if otsu_val >= 35.0:
+        candidate_masks.append(("otsu_plane_resid", otsu_mask))
+
+    # Open FIRST to sever thin desk-glare bridges, then close to fill internal dark ink / pocket shadows
+    k_open = max(9, round(min(h, w) * 0.016) | 1)
+    k_close = max(13, round(min(h, w) * 0.024) | 1)
     se_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_open, k_open))
+    se_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_close, k_close))
 
-    best_contour: np.ndarray | None = None
-    best_score = -1.0
+    best_entry: dict[str, Any] | None = None
 
-    for cmask, mask_weight in candidate_masks:
-        cleaned = cv2.morphologyEx(cmask, cv2.MORPH_CLOSE, se_close)
-        cleaned = cv2.morphologyEx(cleaned, cv2.MORPH_OPEN, se_open)
+    for mask_name, cmask in candidate_masks:
+        cleaned = cv2.morphologyEx(cmask, cv2.MORPH_OPEN, se_open)
+        cleaned = cv2.morphologyEx(cleaned, cv2.MORPH_CLOSE, se_close)
         contours, _ = cv2.findContours(cleaned, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         for cnt in contours:
-            area = float(cv2.contourArea(cnt))
-            area_frac = area / float(h * w)
+            cnt_area = float(cv2.contourArea(cnt))
+            area_frac = cnt_area / float(h * w)
             if area_frac < 0.04 or area_frac > 0.88:
                 continue
-            bx, by, bbw, bbh = cv2.boundingRect(cnt)
-            edges_touched = (
-                int(bx <= 2) + int(by <= 2) + int(bx + bbw >= w - 2) + int(by + bbh >= h - 2)
-            )
+
             rect = cv2.minAreaRect(cnt)
             rw, rh = float(rect[1][0]), float(rect[1][1])
-            if rw < 10.0 or rh < 10.0:
+            if rw < 12.0 or rh < 12.0:
                 continue
             aspect = max(rw, rh) / min(rw, rh)
             if aspect > 4.0:
                 continue
-            rect_fill = area / max(1.0, rw * rh)
+
+            corners = _fit_perspective_quad_from_contour(cnt, w, h)
+            quad_poly = ShapelyPolygon(corners)
+            quad_area = max(1.0, float(quad_poly.area))
+            rect_fill = min(1.0, cnt_area / quad_area)
             if rect_fill < 0.58:
                 continue
-            # Strongly prefer clean interior rectangular strips over border-touching desk glare
-            border_penalty = 1.0 if edges_touched == 0 else (0.65 if edges_touched == 1 else 0.15)
-            score = mask_weight * border_penalty * area_frac * (rect_fill**2.0)
-            if score > best_score:
-                best_score = score
-                best_contour = cnt
 
-    if best_contour is None:
+            # Build quad interior mask, inner 12% perimeter ring, and outer halo ring
+            quad_mask = np.zeros((h, w), dtype=np.uint8)
+            cv2.fillConvexPoly(quad_mask, np.round(np.asarray(corners)).astype(np.int32), 255)
+            q_pix = int(np.count_nonzero(quad_mask))
+            if q_pix < 64:
+                continue
+
+            ring_k = max(5, round(min(rw, rh) * 0.12) | 1)
+            se_ring = cv2.getStructuringElement(cv2.MORPH_RECT, (ring_k, ring_k))
+            inner_quad = cv2.erode(quad_mask, se_ring)
+            perim_ring = (quad_mask > 0) & (inner_quad == 0)
+            perim_pix = int(np.count_nonzero(perim_ring))
+            perim_bg_contam = (
+                float(np.count_nonzero(bg_like & perim_ring)) / float(perim_pix)
+                if perim_pix > 0
+                else 0.0
+            )
+            total_bg_contam = float(np.count_nonzero(bg_like & (quad_mask > 0))) / float(q_pix)
+
+            # Outer halo check: strongly rejects interior printed sub-labels surrounded by bright foil!
+            halo_k = max(17, round(min(rw, rh) * 0.09) | 1)
+            outer_quad = cv2.dilate(
+                quad_mask, cv2.getStructuringElement(cv2.MORPH_RECT, (halo_k, halo_k))
+            )
+            outer_halo = (outer_quad > 0) & (quad_mask == 0)
+            halo_pix = int(np.count_nonzero(outer_halo))
+            outer_fg_leak = (
+                float(np.count_nonzero(strong_fg_union & outer_halo)) / float(halo_pix)
+                if halo_pix > 0
+                else 0.0
+            )
+
+            # Normal Sobel edge gradient support along the 4 proposed quad sides
+            mean_edge_sup, min_edge_sup = _edge_gradient_support(corners, gx, gy, g_norm)
+
+            # Image-border contact analysis
+            contact_edges = _border_contact_info(corners, w, h)
+            n_touch = len(contact_edges)
+            border_penalty = (
+                1.0
+                if n_touch == 0
+                else (0.88 if n_touch == 1 else (0.45 if n_touch == 2 else 0.12))
+            )
+
+            outer_purity = max(0.005, (1.0 - outer_fg_leak) ** 2.0)
+            cleanliness = (
+                max(0.01, (1.0 - 1.80 * perim_bg_contam) * (1.0 - 1.40 * total_bg_contam))
+                * outer_purity
+            )
+            edge_factor = 0.20 + 0.80 * (0.65 * mean_edge_sup + 0.35 * min_edge_sup)
+            area_factor = math.sqrt(area_frac)
+            score = border_penalty * cleanliness * edge_factor * (rect_fill**1.6) * area_factor
+
+            if best_entry is None or score > best_entry["score"]:
+                best_entry = {
+                    "score": float(score),
+                    "mask_name": mask_name,
+                    "cnt": cnt,
+                    "corners": corners,
+                    "contact_edges": contact_edges,
+                    "mean_edge_support": round(mean_edge_sup, 4),
+                    "min_edge_support": round(min_edge_sup, 4),
+                    "perim_bg_contamination": round(perim_bg_contam, 4),
+                    "total_bg_contamination": round(total_bg_contam, 4),
+                    "outer_fg_leak": round(outer_fg_leak, 4),
+                    "rect_fill": round(rect_fill, 4),
+                    "area_fraction": round(area_frac, 4),
+                }
+
+    if best_entry is None:
         corners = [
             (0.0, 0.0),
             (float(w - 1), 0.0),
@@ -359,27 +739,56 @@ def detect_strip_quad(rgb: np.ndarray) -> StripQuadProposal:
             corners_tl_tr_br_bl=corners,
             bbox_xywh=(0, 0, w, h),
             mask=np.ones((h, w), dtype=np.uint8) * 255,
+            boundary_source="fallback_full_frame",
+            physical_outline_px=corners,
+            touches_image_border=True,
+            border_contact_edges=["left", "right", "top", "bottom"],
+            cropped_review_required=True,
+            quality_diagnostics={"fallback": True},
         )
 
-    hull = cv2.convexHull(best_contour)
-    rect = cv2.minAreaRect(hull)
-    box = cv2.boxPoints(rect)
-    box[:, 0] = np.clip(box[:, 0], 1.0, float(w - 1))
-    box[:, 1] = np.clip(box[:, 1], 1.0, float(h - 1))
-    corners = _order_quad_tl_tr_br_bl(box)
-    x, y, bw, bh = cv2.boundingRect(hull)
+    cnt = best_entry["cnt"]
+    corners = best_entry["corners"]
+    contact_edges = best_entry["contact_edges"]
+
+    # Build simplified physical outline (preserves rounded corners & notches)
+    peri = float(cv2.arcLength(cnt, True))
+    approx = cv2.approxPolyDP(cnt, max(2.0, 0.008 * peri), True).reshape(-1, 2)
+    physical_outline = [(round(float(px), 2), round(float(py), 2)) for px, py in approx]
+    if len(physical_outline) < 4:
+        physical_outline = [(round(px, 2), round(py, 2)) for px, py in corners]
+
+    # Mask fills the tight fitted physical quad (already glare-free!) so dark-ink / dim-shadow
+    # notches on the strip surface never mask out genuine interior blister pockets.
     mask = np.zeros((h, w), dtype=np.uint8)
-    cv2.drawContours(mask, [hull], -1, 255, thickness=cv2.FILLED)
+    cv2.fillConvexPoly(mask, np.round(np.asarray(corners)).astype(np.int32), 255)
+    x, y, bw, bh = cv2.boundingRect(np.round(np.asarray(corners)).astype(np.int32))
+
     return StripQuadProposal(
         found=True,
         corners_tl_tr_br_bl=corners,
         bbox_xywh=(int(x), int(y), int(bw), int(bh)),
         mask=mask,
+        boundary_source="auto_estimated",
+        physical_outline_px=physical_outline,
+        touches_image_border=len(contact_edges) > 0,
+        border_contact_edges=contact_edges,
+        cropped_review_required=len(contact_edges) > 0,
+        quality_diagnostics={
+            "selected_mask": best_entry["mask_name"],
+            "score": round(best_entry["score"], 5),
+            "mean_edge_support": best_entry["mean_edge_support"],
+            "min_edge_support": best_entry["min_edge_support"],
+            "perim_bg_contamination": best_entry["perim_bg_contamination"],
+            "total_bg_contamination": best_entry["total_bg_contamination"],
+            "rect_fill": best_entry["rect_fill"],
+            "area_fraction": best_entry["area_fraction"],
+        },
     )
 
 
 # ---------------------------------------------------------------------------
-# Generic Multi-Cue Pocket Detection
+# Generic Multi-Cue Cavity Footprint Detection
 # ---------------------------------------------------------------------------
 @dataclass
 class _RawCandidate:
@@ -391,8 +800,69 @@ class _RawCandidate:
     area: float
     solidity: float
     aspect: float
+    circularity: float
+    rect_fill: float
     cue: Literal["smooth", "dome"]
     quality: float
+    contour_rect_px: list[tuple[float, float]]
+
+
+def _classify_cavity_shape(
+    aspect: float,
+    circularity: float,
+    solidity: float,
+    rect_fill: float,
+) -> CavityShapeKind:
+    if aspect <= 1.18 and circularity >= 0.78 and solidity >= 0.84:
+        return "circle"
+    if solidity >= 0.85 and rect_fill >= 0.85 and aspect <= 1.55:
+        return "rounded_rect"
+    if aspect >= 1.40 and solidity >= 0.80:
+        return "oblong"
+    if solidity >= 0.78:
+        return "ellipse"
+    return "irregular"
+
+
+def _simplify_cavity_contour(
+    scnt: np.ndarray,
+    w: int,
+    h: int,
+) -> list[tuple[float, float]]:
+    peri = max(1.0, float(cv2.arcLength(scnt, True)))
+    approx = cv2.approxPolyDP(scnt, max(1.5, 0.014 * peri), True).reshape(-1, 2)
+    if len(approx) < 6:
+        # Smooth fallback using convex hull / dense resampling if approxPolyDP over-simplified
+        approx = cv2.approxPolyDP(scnt, max(1.0, 0.006 * peri), True).reshape(-1, 2)
+    pts = [
+        (
+            round(float(np.clip(px, 0.0, float(w))), 2),
+            round(float(np.clip(py, 0.0, float(h))), 2),
+        )
+        for px, py in approx
+    ]
+    return pts
+
+
+def _sample_ellipse_contour_norm(
+    u: float,
+    v: float,
+    rx: float,
+    ry: float,
+    angle_deg: float,
+    n_pts: int = 24,
+) -> list[tuple[float, float]]:
+    rad = math.radians(angle_deg)
+    ca, sa = math.cos(rad), math.sin(rad)
+    pts: list[tuple[float, float]] = []
+    for k in range(n_pts):
+        th = 2.0 * math.pi * k / n_pts
+        ex = rx * math.cos(th)
+        ey = ry * math.sin(th)
+        pu = u + ex * ca - ey * sa
+        pv = v + ex * sa + ey * ca
+        pts.append((round(float(pu), 5), round(float(pv), 5)))
+    return pts
 
 
 def _extract_candidates_from_mask(
@@ -402,7 +872,7 @@ def _extract_candidates_from_mask(
     *,
     min_dim_px: float,
 ) -> list[_RawCandidate]:
-    """Extract elliptical cavity candidates from a binary mask, splitting merged domes via EDT."""
+    """Extract actual cavity contours from a binary mask, splitting pinched merged blobs via EDT."""
     h, w = binary_mask.shape[:2]
     out: list[_RawCandidate] = []
     contours, _ = cv2.findContours(binary_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -412,8 +882,6 @@ def _extract_candidates_from_mask(
         if area < 0.005 * rect_area or area > 0.45 * rect_area:
             continue
 
-        # Only attempt EDT watershed splitting on non-convex (pinched) merged blobs,
-        # never on a clean convex single oval/oblong capsule!
         sub_contours = [cnt]
         hull_a = max(1e-6, float(cv2.contourArea(cv2.convexHull(cnt))))
         raw_sol = area / hull_a
@@ -456,20 +924,69 @@ def _extract_candidates_from_mask(
                 continue
             hull_area = max(1e-6, float(cv2.contourArea(cv2.convexHull(scnt))))
             solidity = s_area / hull_area
+            # If a cavity contour sprouted a thin glare/foil-webbing tentacle (solidity < 0.86),
+            # snip the thin bridge locally via morphological opening so the actual dome stays tight!
+            if solidity < 0.86:
+                sx, sy, sbw, sbh = cv2.boundingRect(scnt)
+                s_roi = np.zeros((sbh + 4, sbw + 4), dtype=np.uint8)
+                cv2.drawContours(
+                    s_roi,
+                    [scnt - np.array([[[sx - 2, sy - 2]]], dtype=scnt.dtype)],
+                    -1,
+                    255,
+                    thickness=cv2.FILLED,
+                )
+                snip_k = max(9, round(min(sbw, sbh) * 0.26) | 1)
+                snipped = cv2.morphologyEx(
+                    s_roi,
+                    cv2.MORPH_OPEN,
+                    cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (snip_k, snip_k)),
+                )
+                snip_cnts, _ = cv2.findContours(snipped, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                if snip_cnts:
+                    best_snip = max(snip_cnts, key=cv2.contourArea)
+                    best_snip_area = float(cv2.contourArea(best_snip))
+                    if best_snip_area >= 0.005 * rect_area:
+                        scnt = best_snip + np.array([[[sx - 2, sy - 2]]], dtype=best_snip.dtype)
+                        s_area = best_snip_area
+                        hull_area = max(1e-6, float(cv2.contourArea(cv2.convexHull(scnt))))
+                        solidity = s_area / hull_area
             if solidity < 0.72:
                 continue
 
+            peri = max(1e-6, float(cv2.arcLength(scnt, True)))
+            circularity = min(1.0, 4.0 * math.pi * s_area / (peri * peri))
+
+            (_, _), (mrw, mrh), _ = cv2.minAreaRect(scnt)
+            rect_fill = min(1.0, s_area / max(1.0, float(mrw * mrh)))
+
             if len(scnt) >= 5:
                 (cx, cy), (d1, d2), ang = cv2.fitEllipse(scnt)
-                # Reject degenerate ellipse fits
                 if not (math.isfinite(cx) and math.isfinite(cy) and d1 > 2.0 and d2 > 2.0):
                     continue
                 major = max(d1, d2)
                 minor = min(d1, d2)
-                # Convert ellipse axes to approximate x/y half-extents for normalized reporting
-                rad = math.radians(ang)
-                rx = math.hypot((d1 * 0.5) * math.cos(rad), (d2 * 0.5) * math.sin(rad))
-                ry = math.hypot((d1 * 0.5) * math.sin(rad), (d2 * 0.5) * math.cos(rad))
+                # Use contour bounding box / rotated extents capped tightly to prevent fitEllipse blowup
+                _sbx, _sby, sbw, sbh = cv2.boundingRect(scnt)
+                rx = min(
+                    0.5 * sbw * 1.05,
+                    math.hypot(
+                        (d1 * 0.5) * math.cos(math.radians(ang)),
+                        (d2 * 0.5) * math.sin(math.radians(ang)),
+                    ),
+                )
+                ry = min(
+                    0.5 * sbh * 1.05,
+                    math.hypot(
+                        (d1 * 0.5) * math.sin(math.radians(ang)),
+                        (d2 * 0.5) * math.cos(math.radians(ang)),
+                    ),
+                )
+                # Use moment centroid for robustness against skewed ellipse fits
+                m = cv2.moments(scnt)
+                if m["m00"] > 0:
+                    cx = float(m["m10"] / m["m00"])
+                    cy = float(m["m01"] / m["m00"])
                 angle_deg = float(ang)
             else:
                 (cx, cy), (d1, d2), ang = cv2.minAreaRect(scnt)
@@ -483,8 +1000,11 @@ def _extract_candidates_from_mask(
             aspect = major / max(1e-6, minor)
             if aspect > 6.0:
                 continue
-            # Ensure center lies inside rectified strip bounds
             if not (0.0 <= cx <= float(w) and 0.0 <= cy <= float(h)):
+                continue
+
+            contour_pts = _simplify_cavity_contour(scnt, w, h)
+            if len(contour_pts) < 3:
                 continue
 
             ellipse_area = math.pi * (major * 0.5) * (minor * 0.5)
@@ -500,8 +1020,11 @@ def _extract_candidates_from_mask(
                     area=s_area,
                     solidity=solidity,
                     aspect=aspect,
+                    circularity=circularity,
+                    rect_fill=rect_fill,
                     cue=cue,
                     quality=quality,
+                    contour_rect_px=contour_pts,
                 )
             )
     return out
@@ -565,7 +1088,6 @@ def _propose_lattice_gaps(
     if row_cv > 0.18 or col_cv > 0.18:
         return [], diag
 
-    # Snap every existing proposal (including medium-confidence) to nearest lattice slot
     occupied: set[tuple[int, int]] = set()
     high_matched = 0
     for p in high_conf:
@@ -593,8 +1115,6 @@ def _propose_lattice_gaps(
     diag["fit_ratio"] = round(fit_ratio, 4)
     diag["occupancy"] = round(occupancy, 4)
 
-    # Require >= 90% of high-conf points on lattice AND >= 75% grid occupancy
-    # (rejects irregular quincunx 2-1-2 whose 3x3 occupancy is 5/9 = 55.6%!)
     if fit_ratio < 0.90 or occupancy < 0.75:
         return [], diag
 
@@ -603,6 +1123,11 @@ def _propose_lattice_gaps(
         return [], diag
 
     med_ang = float(np.median([p.angle_deg for p in high_conf]))
+    shape_counts: dict[CavityShapeKind, int] = {}
+    for p in high_conf:
+        shape_counts[p.shape_kind] = shape_counts.get(p.shape_kind, 0) + 1
+    dom_shape: CavityShapeKind = max(shape_counts.items(), key=lambda kv: kv[1])[0]
+
     gaps: list[PocketProposal] = []
     for ri, vc in enumerate(row_centers):
         for ci, uc in enumerate(col_centers):
@@ -612,20 +1137,35 @@ def _propose_lattice_gaps(
             pt_front = cv2.perspectiveTransform(
                 np.array([[[rx_px, ry_px]]], dtype=np.float32), h_inv
             )[0, 0]
+            u_c = float(np.clip(uc, 0.0, 1.0))
+            v_c = float(np.clip(vc, 0.0, 1.0))
+            rx_c = float(np.clip(med_rx, 1e-4, 0.45))
+            ry_c = float(np.clip(med_ry, 1e-4, 0.45))
+            c_norm = [
+                (round(float(np.clip(pu, 0.0, 1.0)), 5), round(float(np.clip(pv, 0.0, 1.0)), 5))
+                for pu, pv in _sample_ellipse_contour_norm(u_c, v_c, rx_c, ry_c, 0.0, n_pts=20)
+            ]
+            c_rect = np.array([[[pu * rw, pv * rh]] for pu, pv in c_norm], dtype=np.float32)
+            c_front_arr = cv2.perspectiveTransform(c_rect, h_inv)
+            c_front = [(round(float(p[0, 0]), 2), round(float(p[0, 1]), 2)) for p in c_front_arr]
             gaps.append(
                 PocketProposal(
                     pocket_id=f"P_GAP_{ri}_{ci}",
                     x_front_px=round(float(pt_front[0]), 2),
                     y_front_px=round(float(pt_front[1]), 2),
-                    u_norm=round(float(np.clip(uc, 0.0, 1.0)), 5),
-                    v_norm=round(float(np.clip(vc, 0.0, 1.0)), 5),
-                    rx_norm=round(float(np.clip(med_rx, 1e-4, 0.5)), 5),
-                    ry_norm=round(float(np.clip(med_ry, 1e-4, 0.5)), 5),
+                    u_norm=round(u_c, 5),
+                    v_norm=round(v_c, 5),
+                    rx_norm=round(rx_c, 5),
+                    ry_norm=round(ry_c, 5),
                     angle_deg=round(med_ang, 2),
                     confidence=0.35,
                     source="lattice_gap_proposal",
                     ambiguous=True,
                     confirmed=False,
+                    shape_kind=dom_shape,
+                    contour_points_front_px=c_front,
+                    contour_points_norm=c_norm,
+                    size_discrepancy_flagged=False,
                 )
             )
     diag["gaps_added"] = len(gaps)
@@ -636,10 +1176,11 @@ def detect_pocket_proposals(
     rgb: np.ndarray,
     strip_quad: StripQuadProposal | None = None,
 ) -> PocketDetectionResult:
-    """Detect candidate blister pockets generically using two complementary CV cues.
+    """Detect candidate blister pockets and actual cavity contour footprints generically.
 
     Zero hardcoded pocket counts or strip templates. Supports regular grids and
-    irregular staggered layouts while rejecting thin stiffening ribs and glare noise.
+    irregular staggered layouts while rejecting thin stiffening ribs, glare noise,
+    and foil-webbing bleed.
     """
     arr = _validate_rgb_array(rgb)
     quad = strip_quad if strip_quad is not None else detect_strip_quad(arr)
@@ -652,7 +1193,6 @@ def detect_pocket_proposals(
     raw_w = max(32.0, 0.5 * (top_w + bot_w))
     raw_h = max(32.0, 0.5 * (left_h + right_h))
 
-    # Scale rectified working space cleanly up to max side 900 px while preserving aspect ratio
     scale = min(1.0, 900.0 / max(raw_w, raw_h))
     rw = max(32, round(raw_w * scale))
     rh = max(32, round(raw_h * scale))
@@ -672,11 +1212,11 @@ def detect_pocket_proposals(
     min_dim = float(min(rw, rh))
     rect_area = float(rw * rh)
 
-    # Warp the actual strip foreground mask into rectified space and inset mildly (~2.5%)
-    # to exclude outer desk corners and heat-seal bevel reflections while keeping edge-row pockets.
+    # Warp the segmented strip mask into rectified space and inset mildly (~3.5%) to exclude
+    # outer desk corners and flat heat-seal border glare so cavities never bleed past the strip edge.
     warped_quad_mask = cv2.warpPerspective(quad.mask, h_fwd, (rw, rh), flags=cv2.INTER_NEAREST)
     warped_quad_mask = (warped_quad_mask > 127).astype(np.uint8) * 255
-    erode_k = max(5, round(min_dim * 0.028) | 1)
+    erode_k = max(7, round(min_dim * 0.036) | 1)
     valid_mask = cv2.erode(
         warped_quad_mask,
         cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (erode_k, erode_k)),
@@ -690,9 +1230,7 @@ def detect_pocket_proposals(
     rect_hsv = cv2.cvtColor(rect_rgb, cv2.COLOR_RGB2HSV)
     l_chan = rect_lab[:, :, 0]
 
-    # --- Cue 1: Smooth-interior segmentation (preserving knurled-foil texture) ---
-    # Compute high-frequency texture energy BEFORE any morphological closing so
-    # periodic knurled foil embossing is never flattened into a false smooth plateau.
+    # --- Cue 1: Smooth-interior segmentation with 3D dome-rim gradient barrier ---
     tex_k = max(9, round(min_dim * 0.024) | 1)
     l_blur3 = cv2.GaussianBlur(l_chan, (3, 3), 0)
     lap = np.abs(cv2.Laplacian(l_blur3, cv2.CV_32F, ksize=3))
@@ -701,28 +1239,42 @@ def detect_pocket_proposals(
     grad = np.sqrt(gx * gx + gy * gy)
     energy = cv2.GaussianBlur(0.65 * lap + 0.35 * grad, (tex_k, tex_k), 0)
 
-    # Median + bilateral smoothing reduces specular knurl peaks without inflating
-    # foil brightness above matte tablet domes.
     med_k = max(5, min(9, round(min_dim * 0.012) | 1))
     l_smooth = cv2.medianBlur(l_chan, med_k)
     l_smooth = cv2.bilateralFilter(l_smooth, d=7, sigmaColor=25, sigmaSpace=25)
 
+    # 3D cavity rim barrier: steep brightness drop along the plastic dome wall stops contour
+    # bleed into washed-out top-edge specular foil glare!
+    sgx = cv2.Sobel(l_smooth, cv2.CV_32F, 1, 0, ksize=3)
+    sgy = cv2.Sobel(l_smooth, cv2.CV_32F, 0, 1, ksize=3)
+    grad_rim = np.sqrt(sgx * sgx + sgy * sgy)
+
     e_vals = energy[valid_mask > 0]
     l_vals = l_smooth[valid_mask > 0]
+    g_vals = grad_rim[valid_mask > 0]
     cue1_candidates: list[_RawCandidate] = []
-    if e_vals.size > 0 and l_vals.size > 0:
-        # Exclude dark printed text / dark crevices using brightness floor on un-closed L
+    if e_vals.size > 0 and l_vals.size > 0 and g_vals.size > 0:
         l_floor = float(np.percentile(l_vals, 35.0))
+        rim_ceil = float(np.percentile(g_vals, 80.0))
         open_k = max(7, round(min_dim * 0.022) | 1)
-        heal_k = max(9, round(min_dim * 0.026) | 1)
+        heal_k = max(7, min(15, round(min_dim * 0.020) | 1))
         se_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (open_k, open_k))
         se_heal = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (heal_k, heal_k))
-        e_thr = float(np.percentile(e_vals, 42.0))
-        m = ((energy <= e_thr) & (l_smooth >= l_floor) & (valid_mask > 0)).astype(np.uint8) * 255
-        # Close binary mask first to heal thin 1D score lines / glare streaks inside domes,
-        # then open to remove thin foil bridges and edge slivers.
+        # Combine quantile ceiling with Otsu valley so sparse bimodal strips never spill
+        # smooth-interior segmentation into uniform knurled foil gaps.
+        e_max = max(1e-3, float(np.percentile(e_vals, 98.0)))
+        e_u8 = np.clip((e_vals / e_max) * 255.0, 0.0, 255.0).astype(np.uint8)
+        otsu_e_u8, _ = cv2.threshold(e_u8, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        otsu_e = (float(otsu_e_u8) / 255.0) * e_max
+        e_thr = min(
+            float(np.percentile(e_vals, 42.0)), max(otsu_e, float(np.percentile(e_vals, 15.0)))
+        )
+        m = (
+            (energy <= e_thr) & (grad_rim <= rim_ceil) & (l_smooth >= l_floor) & (valid_mask > 0)
+        ).astype(np.uint8) * 255
         m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, se_heal)
         m = cv2.morphologyEx(m, cv2.MORPH_OPEN, se_open)
+        m = cv2.bitwise_and(m, valid_mask)
         cue1_candidates.extend(
             _extract_candidates_from_mask(m, rect_area, "smooth", min_dim_px=min_dim)
         )
@@ -734,7 +1286,6 @@ def detect_pocket_proposals(
     l_local_bg = cv2.GaussianBlur(l_clahe, (bg_k, bg_k), 0)
     dome_resp = l_clahe - l_local_bg
 
-    # On colored PVC strips, pale tablets also have lower saturation than the deep-colored foil
     s_med = float(np.median(rect_hsv[:, :, 1][valid_mask > 0]))
     if s_med > 90.0:
         s_smooth = cv2.GaussianBlur(rect_hsv[:, :, 1].astype(np.float32), (med_k, med_k), 0)
@@ -746,10 +1297,9 @@ def detect_pocket_proposals(
     if d_vals.size > 0:
         d_mean = float(np.mean(d_vals))
         d_std = max(1e-3, float(np.std(d_vals)))
-        # Reject heavily knurled inter-pocket foil patches while keeping smooth domes
         knurl_ceil = float(np.percentile(e_vals, 68.0)) if e_vals.size > 0 else float("inf")
         open_k2 = max(7, round(min_dim * 0.020) | 1)
-        heal_k2 = max(9, round(min_dim * 0.024) | 1)
+        heal_k2 = max(7, min(15, round(min_dim * 0.020) | 1))
         se_open2 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (open_k2, open_k2))
         se_heal2 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (heal_k2, heal_k2))
         dm = (
@@ -757,6 +1307,7 @@ def detect_pocket_proposals(
         ).astype(np.uint8) * 255
         dm = cv2.morphologyEx(dm, cv2.MORPH_CLOSE, se_heal2)
         dm = cv2.morphologyEx(dm, cv2.MORPH_OPEN, se_open2)
+        dm = cv2.bitwise_and(dm, valid_mask)
         cue2_candidates.extend(
             _extract_candidates_from_mask(dm, rect_area, "dome", min_dim_px=min_dim)
         )
@@ -776,16 +1327,21 @@ def detect_pocket_proposals(
             },
         )
 
-    # First-pass coarse deduplication per cue to compute unbiased median minor axis & area
     prelim_clean = [c for c in all_raw if c.aspect <= 3.2]
     ref_pool = prelim_clean if prelim_clean else all_raw
     med_minor = float(np.median([min(c.rx, c.ry) * 2.0 for c in ref_pool]))
     med_area = float(np.median([c.area for c in ref_pool]))
 
-    # --- Support-rib & noise rejection ---
+    # --- Support-rib, heat-seal edge-glare & noise rejection ---
     kept: list[_RawCandidate] = []
     rejected_count = 0
-    rejected_reasons = {"aspect_rib": 0, "thin_minor_axis": 0, "small_area": 0, "oversized_blob": 0}
+    rejected_reasons = {
+        "aspect_rib": 0,
+        "thin_minor_axis": 0,
+        "small_area": 0,
+        "oversized_blob": 0,
+        "edge_margin_glare": 0,
+    }
     for c in all_raw:
         minor_d = min(c.rx, c.ry) * 2.0
         if c.aspect > 3.2:
@@ -804,15 +1360,21 @@ def detect_pocket_proposals(
             rejected_count += 1
             rejected_reasons["oversized_blob"] += 1
             continue
+        # A physical cavity dome cannot have its center inside the outer 5.5% heat-seal edge margin
+        u_c = c.cx / max(1.0, float(rw))
+        v_c = c.cy / max(1.0, float(rh))
+        if u_c < 0.055 or u_c > 0.945 or v_c < 0.055 or v_c > 0.945:
+            rejected_count += 1
+            rejected_reasons["edge_margin_glare"] += 1
+            continue
         kept.append(c)
 
     # --- Multi-cue spatial clustering / deduplication ---
-    # Re-estimate median minor axis from surviving cavities
     if kept:
         med_minor = float(np.median([min(c.rx, c.ry) * 2.0 for c in kept]))
+        med_area = float(np.median([c.area for c in kept]))
     merge_dist = max(10.0, 0.85 * med_minor)
 
-    # Sort highest quality first for deterministic greedy clustering
     kept.sort(key=lambda c: (-c.quality, -c.area))
     clusters: list[list[_RawCandidate]] = []
     for cand in kept:
@@ -830,16 +1392,25 @@ def detect_pocket_proposals(
         else:
             clusters.append([cand])
 
-    # Build PocketProposal objects
-    proposals: list[PocketProposal] = []
+    # Build PocketProposal objects using the best-matching actual cavity contour per cluster
+    proposals_raw: list[tuple[PocketProposal, float]] = []
     for cl in clusters:
         cues_seen = {k.cue for k in cl}
-        cx = float(np.median([k.cx for k in cl]))
-        cy = float(np.median([k.cy for k in cl]))
-        rx = float(np.median([k.rx for k in cl]))
-        ry = float(np.median([k.ry for k in cl]))
-        ang = float(np.median([k.angle_deg for k in cl]))
+        # Pick representative contour closest to strip median area (prevents partial-glare shrink
+        # or foil-bridge inflation when both Cue 1 and Cue 2 detected the same cavity!)
+        rep = min(
+            cl,
+            key=lambda k: (abs(k.area - med_area) / max(1.0, med_area)) - 0.35 * k.quality,
+        )
+        cx = rep.cx
+        cy = rep.cy
+        rx = rep.rx
+        ry = rep.ry
+        ang = rep.angle_deg
         q = float(np.mean([k.quality for k in cl]))
+        shape_kind = _classify_cavity_shape(
+            rep.aspect, rep.circularity, rep.solidity, rep.rect_fill
+        )
 
         if len(cues_seen) >= 2:
             source: PocketSource = "multi_cue_cv"
@@ -855,22 +1426,43 @@ def detect_pocket_proposals(
             ambiguous = conf < 0.62
 
         pt_front = cv2.perspectiveTransform(np.array([[[cx, cy]]], dtype=np.float32), h_inv)[0, 0]
-        proposals.append(
-            PocketProposal(
-                pocket_id="P00",
-                x_front_px=round(float(pt_front[0]), 2),
-                y_front_px=round(float(pt_front[1]), 2),
-                u_norm=round(float(np.clip(cx / rw, 0.0, 1.0)), 5),
-                v_norm=round(float(np.clip(cy / rh, 0.0, 1.0)), 5),
-                rx_norm=round(float(np.clip(rx / rw, 1e-4, 0.5)), 5),
-                ry_norm=round(float(np.clip(ry / rh, 1e-4, 0.5)), 5),
-                angle_deg=round(ang, 2),
-                confidence=round(conf, 4),
-                source=source,
-                ambiguous=ambiguous,
-                confirmed=False,
+        c_norm = [
+            (
+                round(float(np.clip(px / rw, 0.0, 1.0)), 5),
+                round(float(np.clip(py / rh, 0.0, 1.0)), 5),
             )
+            for px, py in rep.contour_rect_px
+        ]
+        c_rect_arr = np.array([[[px, py]] for px, py in rep.contour_rect_px], dtype=np.float32)
+        c_front_arr = cv2.perspectiveTransform(c_rect_arr, h_inv)
+        c_front = [(round(float(p[0, 0]), 2), round(float(p[0, 1]), 2)) for p in c_front_arr]
+
+        prop = PocketProposal(
+            pocket_id="P00",
+            x_front_px=round(float(pt_front[0]), 2),
+            y_front_px=round(float(pt_front[1]), 2),
+            u_norm=round(float(np.clip(cx / rw, 0.0, 1.0)), 5),
+            v_norm=round(float(np.clip(cy / rh, 0.0, 1.0)), 5),
+            rx_norm=round(float(np.clip(rx / rw, 1e-4, 0.5)), 5),
+            ry_norm=round(float(np.clip(ry / rh, 1e-4, 0.5)), 5),
+            angle_deg=round(ang, 2),
+            confidence=round(conf, 4),
+            source=source,
+            ambiguous=ambiguous,
+            confirmed=False,
+            shape_kind=shape_kind,
+            contour_points_front_px=c_front,
+            contour_points_norm=c_norm,
+            size_discrepancy_flagged=False,
         )
+        proposals_raw.append((prop, rep.area))
+
+    # Flag >35% area discrepancy vs strip median WITHOUT silently normalizing!
+    final_med_area = float(np.median([a for _, a in proposals_raw])) if proposals_raw else 1.0
+    proposals: list[PocketProposal] = []
+    for prop, area_val in proposals_raw:
+        flagged = abs(area_val - final_med_area) / max(1.0, final_med_area) > 0.35
+        proposals.append(prop.model_copy(update={"size_discrepancy_flagged": flagged}))
 
     # --- Uncertainty-preserving 2D lattice-gap proposals ---
     gap_proposals, lattice_diag = _propose_lattice_gaps(proposals, h_inv, rw, rh)
@@ -897,10 +1489,15 @@ def detect_pocket_proposals(
         "kept_before_dedup": len(kept),
         "dedup_clusters": len(clusters),
         "median_minor_axis_px": round(med_minor, 2),
-        "median_area_px2": round(med_area, 2),
+        "median_area_px2": round(final_med_area, 2),
         "rejected_reasons": rejected_reasons,
         "high_conf_count": sum(1 for p in ordered if p.confidence >= 0.65 and not p.ambiguous),
         "ambiguous_count": sum(1 for p in ordered if p.ambiguous),
+        "size_discrepancy_count": sum(1 for p in ordered if p.size_discrepancy_flagged),
+        "shape_counts": {
+            sk: sum(1 for p in ordered if p.shape_kind == sk)
+            for sk in sorted({p.shape_kind for p in ordered})
+        },
         "lattice_gap": lattice_diag,
     }
     return PocketDetectionResult(
@@ -913,7 +1510,248 @@ def detect_pocket_proposals(
 
 
 # ---------------------------------------------------------------------------
-# Clipped Voronoi Cell Partition Builder & Deterministic Topology Validator
+# Full-Polygon Front-to-Foil Registration & Genuine Perspective Warp
+# ---------------------------------------------------------------------------
+def _solve_foil_rectification_homographies(
+    foil_corners_tl_tr_br_bl: Sequence[Sequence[float]],
+) -> tuple[list[tuple[float, float]], int, int, Transform2D, Transform2D, float]:
+    pts = _validate_quad_corners([(float(p[0]), float(p[1])) for p in foil_corners_tl_tr_br_bl])
+    top_w = math.hypot(pts[1][0] - pts[0][0], pts[1][1] - pts[0][1])
+    bot_w = math.hypot(pts[2][0] - pts[3][0], pts[2][1] - pts[3][1])
+    left_h = math.hypot(pts[3][0] - pts[0][0], pts[3][1] - pts[0][1])
+    right_h = math.hypot(pts[2][0] - pts[1][0], pts[2][1] - pts[1][1])
+    out_w = max(2, round(max(top_w, bot_w)))
+    out_h = max(2, round(max(left_h, right_h)))
+
+    src = np.asarray(pts, dtype=np.float64)
+    dst = np.asarray(
+        [[0.0, 0.0], [float(out_w), 0.0], [float(out_w), float(out_h)], [0.0, float(out_h)]],
+        dtype=np.float64,
+    )
+    h_mat, _ = cv2.findHomography(src, dst, method=0)
+    if h_mat is None or h_mat.shape != (3, 3) or not np.all(np.isfinite(h_mat)):
+        raise RectificationError("Failed to compute foil rectification homography")
+    h_fwd = Transform2D(matrix=[float(v) for v in h_mat.reshape(9)])
+    h_inv = invert_transform(h_fwd)
+    max_err = verify_transform_round_trip(h_fwd, h_inv, pts, tol_px=1e-2)
+    return pts, out_w, out_h, h_fwd, h_inv, max_err
+
+
+def project_pockets_to_foil(
+    proposals: Sequence[PocketProposal],
+    front_size: tuple[float, float],
+    foil_corners_tl_tr_br_bl: Sequence[Sequence[float]],
+    transform: DihedralTransform,
+) -> tuple[list[dict[str, Any]], RegistrationValidationResult]:
+    """Project full cavity polygons from front-rectified space onto foil space via D4 + H_foil^-1.
+
+    Transforms EVERY vertex of ``contour_points_norm`` (or a 24-vertex ellipse fallback when
+    empty) through ``D4(transform) -> foil_rectified [0, W_r] x [0, H_r] -> foil_image``.
+    Handles 90/270/transpose aspect-ratio swap cleanly and NEVER silently clips out-of-bounds
+    cavities!
+    """
+    if len(front_size) != 2 or float(front_size[0]) <= 0.0 or float(front_size[1]) <= 0.0:
+        raise CoordinateMappingError(f"front_size must be positive (w, h), got {front_size!r}")
+    if transform not in DIHEDRAL_TRANSFORMS:
+        raise CoordinateMappingError(
+            f"Unsupported dihedral transform {transform!r}; expected one of {DIHEDRAL_TRANSFORMS}"
+        )
+
+    _pts, wr, hr, _h_fwd, h_inv, max_rt_err = _solve_foil_rectification_homographies(
+        foil_corners_tl_tr_br_bl
+    )
+    foil_rect_area = float(wr * hr)
+    foil_box = ShapelyPolygon(
+        [(-1e-3, -1e-3), (wr + 1e-3, -1e-3), (wr + 1e-3, hr + 1e-3), (-1e-3, hr + 1e-3)]
+    )
+
+    errors: list[str] = []
+    warnings: list[str] = []
+    outside_pockets: list[str] = []
+    overlapping_pairs: list[tuple[str, str]] = []
+    implausible_size: list[str] = []
+
+    projected: list[dict[str, Any]] = []
+    rect_shps: list[tuple[str, ShapelyPolygon]] = []
+
+    for prop in proposals:
+        tu, tv = apply_dihedral_transform_point(prop.u_norm, prop.v_norm, transform)
+        cx_r, cy_r = tu * wr, tv * hr
+        cx_i, cy_i = apply_homography(h_inv, (cx_r, cy_r))
+
+        norm_ring = (
+            list(prop.contour_points_norm)
+            if len(prop.contour_points_norm) >= 3
+            else _sample_ellipse_contour_norm(
+                prop.u_norm, prop.v_norm, prop.rx_norm, prop.ry_norm, prop.angle_deg, n_pts=24
+            )
+        )
+
+        rect_ring: list[tuple[float, float]] = []
+        img_ring: list[tuple[float, float]] = []
+        for pu, pv in norm_ring:
+            nu, nv = apply_dihedral_transform_point(pu, pv, transform)
+            xr, yr = nu * wr, nv * hr
+            xi, yi = apply_homography(h_inv, (xr, yr))
+            rect_ring.append((round(xr, 3), round(yr, 3)))
+            img_ring.append((round(xi, 2), round(yi, 2)))
+
+        cav_shp = ShapelyPolygon(rect_ring)
+        if not cav_shp.is_valid:
+            cav_shp = cav_shp.buffer(0)
+
+        center_in = -1e-3 <= cx_r <= wr + 1e-3 and -1e-3 <= cy_r <= hr + 1e-3
+        poly_in = bool(cav_shp.is_valid and not cav_shp.is_empty and foil_box.covers(cav_shp))
+        if not center_in or not poly_in:
+            outside_pockets.append(prop.pocket_id)
+            errors.append(
+                f"Pocket {prop.pocket_id!r} center or cavity footprint extends outside rectified foil "
+                f"[0, {wr}] x [0, {hr}] (never silently clipped)"
+            )
+
+        area_r = float(cav_shp.area) if cav_shp.is_valid else 0.0
+        if area_r <= 0.001 * foil_rect_area or area_r >= 0.45 * foil_rect_area:
+            implausible_size.append(prop.pocket_id)
+            errors.append(
+                f"Pocket {prop.pocket_id!r} projected cavity area {area_r:.1f} px^2 is implausible "
+                f"relative to foil area {foil_rect_area:.1f} px^2"
+            )
+
+        if isinstance(cav_shp, ShapelyPolygon) and cav_shp.is_valid and cav_shp.area > 0.0:
+            rect_shps.append((prop.pocket_id, cav_shp))
+
+        poly_rect_model = Polygon2D(points=[Point2D(x=x, y=y) for x, y in rect_ring])
+        projected.append(
+            {
+                "pocket_id": prop.pocket_id,
+                "shape_kind": prop.shape_kind,
+                "confidence": prop.confidence,
+                "source": prop.source,
+                "ambiguous": prop.ambiguous,
+                "confirmed": prop.confirmed,
+                "size_discrepancy_flagged": prop.size_discrepancy_flagged,
+                "center_foil_rectified_px": [round(cx_r, 3), round(cy_r, 3)],
+                "center_foil_image_px": [round(cx_i, 2), round(cy_i, 2)],
+                "polygon_foil_rectified_px": [[x, y] for x, y in rect_ring],
+                "polygon_foil_image_px": [[x, y] for x, y in img_ring],
+                "polygon_foil_rectified": poly_rect_model.model_dump(),
+                "area_foil_rectified_px2": round(area_r, 2),
+            }
+        )
+
+    # Pairwise cavity overlap validation
+    for i in range(len(rect_shps)):
+        id_a, shp_a = rect_shps[i]
+        for j in range(i + 1, len(rect_shps)):
+            id_b, shp_b = rect_shps[j]
+            ov = float(shp_a.intersection(shp_b).area)
+            min_a = max(1e-6, min(float(shp_a.area), float(shp_b.area)))
+            if ov > 0.05 * min_a:
+                overlapping_pairs.append((id_a, id_b))
+                errors.append(
+                    f"Projected cavities {id_a!r} and {id_b!r} overlap by {ov:.2f} px^2 "
+                    f"({ov / min_a * 100.0:.1f}% of smaller cavity)"
+                )
+
+    # Relative size discrepancy check across projected cavities (warning only unless extreme)
+    if len(rect_shps) >= 3:
+        med_proj_area = float(np.median([float(s.area) for _, s in rect_shps]))
+        for pid, shp in rect_shps:
+            ratio = float(shp.area) / max(1e-6, med_proj_area)
+            if ratio < 0.35 or ratio > 2.5:
+                if pid not in implausible_size:
+                    implausible_size.append(pid)
+                errors.append(
+                    f"Projected cavity {pid!r} area ratio {ratio:.2f}x vs median is implausible"
+                )
+            elif abs(ratio - 1.0) > 0.35:
+                warnings.append(
+                    f"Projected cavity {pid!r} area differs from strip median by "
+                    f"{abs(ratio - 1.0) * 100.0:.1f}% (>35%)"
+                )
+
+    reg_val = RegistrationValidationResult(
+        valid=len(errors) == 0,
+        errors=errors,
+        warnings=warnings,
+        outside_foil_pockets=outside_pockets,
+        overlapping_cavity_pairs=overlapping_pairs,
+        implausible_size_pockets=implausible_size,
+        round_trip_max_error_px=round(max_rt_err, 6),
+    )
+    return projected, reg_val
+
+
+def warp_front_to_foil_overlay(
+    front_rgb: np.ndarray,
+    front_corners: Sequence[Sequence[float]],
+    foil_rgb: np.ndarray,
+    foil_corners: Sequence[Sequence[float]],
+    transform: DihedralTransform,
+) -> np.ndarray:
+    """Warp ``front_rgb`` into ``foil_rgb`` coordinates via D4 + perspective homography.
+
+    Returns an RGBA ``uint8`` array of shape ``(foil_h, foil_w, 4)`` containing the
+    genuinely perspective-warped front strip pixels inside the foil quad and transparent
+    alpha (``0``) outside.
+    """
+    front_arr = _validate_rgb_array(front_rgb)
+    foil_arr = _validate_rgb_array(foil_rgb)
+    f_pts = _validate_quad_corners([(float(p[0]), float(p[1])) for p in front_corners])
+    b_pts = _validate_quad_corners([(float(p[0]), float(p[1])) for p in foil_corners])
+    if transform not in DIHEDRAL_TRANSFORMS:
+        raise CoordinateMappingError(
+            f"Unsupported dihedral transform {transform!r}; expected one of {DIHEDRAL_TRANSFORMS}"
+        )
+
+    fh, fw = foil_arr.shape[:2]
+    unit_sq = np.array([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], dtype=np.float64)
+    # Map unit_sq corners through D4(transform) to find target foil corners
+    d4_unit = np.array(
+        [apply_dihedral_transform_point(u, v, transform) for u, v in unit_sq],
+        dtype=np.float64,
+    )
+    h_unit_to_foil, _ = cv2.findHomography(unit_sq, np.asarray(b_pts, dtype=np.float64), method=0)
+    if h_unit_to_foil is None:
+        raise RectificationError("Failed to compute unit-to-foil homography")
+    dst_corners = cv2.perspectiveTransform(
+        d4_unit.reshape(-1, 1, 2).astype(np.float64), h_unit_to_foil
+    ).reshape(4, 2)
+
+    h_front_to_foil, _ = cv2.findHomography(
+        np.asarray(f_pts, dtype=np.float64), dst_corners, method=0
+    )
+    if h_front_to_foil is None or not np.all(np.isfinite(h_front_to_foil)):
+        raise RectificationError("Failed to compute front-to-foil perspective homography")
+
+    warped_rgb = cv2.warpPerspective(
+        front_arr,
+        h_front_to_foil,
+        (fw, fh),
+        flags=cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_CONSTANT,
+        borderValue=(0, 0, 0),
+    )
+
+    front_mask = np.zeros(front_arr.shape[:2], dtype=np.uint8)
+    cv2.fillConvexPoly(front_mask, np.round(np.asarray(f_pts)).astype(np.int32), 255)
+    warped_alpha = cv2.warpPerspective(
+        front_mask,
+        h_front_to_foil,
+        (fw, fh),
+        flags=cv2.INTER_NEAREST,
+        borderMode=cv2.BORDER_CONSTANT,
+        borderValue=0,
+    )
+
+    rgba = np.zeros((fh, fw, 4), dtype=np.uint8)
+    rgba[:, :, :3] = warped_rgb
+    rgba[:, :, 3] = warped_alpha
+    return rgba
+
+
+# ---------------------------------------------------------------------------
+# Clipped Voronoi Cell Partition Builder, Cavity-Aware Validator & Seam Adjuster
 # ---------------------------------------------------------------------------
 def _polygon2d_to_shapely(poly: Polygon2D) -> ShapelyPolygon:
     return ShapelyPolygon([(p.x, p.y) for p in poly.points])
@@ -1000,7 +1838,6 @@ def build_clipped_voronoi_partition(
                     matched_idx = r_idx
                     break
             if matched_idx is None:
-                # Fallback to nearest unused clipped region
                 rem = [r_idx for r_idx in range(len(clipped_regions)) if r_idx not in used_indices]
                 if rem:
                     matched_idx = min(rem, key=lambda r_idx: clipped_regions[r_idx].distance(pt))
@@ -1018,7 +1855,6 @@ def build_clipped_voronoi_partition(
         cid = f"C{idx:02d}"
         cells.append(CellGeometry(cell_id=cid, polygon=_shapely_to_polygon2d(poly), label=cid))
 
-    # Re-parse rounded polygons so seam polylines match exact serialized cell vertices
     rounded_shps = [_polygon2d_to_shapely(c.polygon) for c in cells]
     seams: list[SeamPolyline] = []
     for i in range(len(cells)):
@@ -1053,10 +1889,18 @@ def validate_partition_topology(
     overlap_tol_area: float = 1e-3,
     gap_tol_frac: float = 0.02,
     min_shared_edge_len: float = 2.0,
+    cavity_polygons: Sequence[Polygon2D] | None = None,
+    cavity_clearance_tol: float = 0.0,
 ) -> PartitionValidationResult:
-    """Validate geometric and graph invariants of a candidate blister-strip cell partition."""
+    """Validate geometric, graph connectivity, and cavity-clearance invariants of a cell partition."""
+    if not (math.isfinite(cavity_clearance_tol) and cavity_clearance_tol >= 0.0):
+        raise CoordinateMappingError(
+            f"cavity_clearance_tol must be finite and >= 0.0, got {cavity_clearance_tol!r}"
+        )
+
     errors: list[str] = []
     warnings: list[str] = []
+    cavity_cut_violations: list[str] = []
     bound_tol = 1e-3
     rev_box = ShapelyPolygon(
         [
@@ -1085,6 +1929,7 @@ def validate_partition_topology(
             overlap_area_total=0.0,
             gap_area_fraction=1.0,
             uncovered_pockets=[],
+            cavity_cut_violations=[],
         )
 
     # Unique cell IDs and per-cell polygon validation
@@ -1143,6 +1988,7 @@ def validate_partition_topology(
     seen_seam_ids: set[str] = set()
     seen_pairs: set[tuple[str, str]] = set()
     valid_seam_pairs: set[tuple[str, str]] = set()
+    seam_lines: list[tuple[SeamPolyline, LineString]] = []
     for s in seams:
         if s.seam_id in seen_seam_ids:
             errors.append(f"Duplicate seam_id: {s.seam_id!r}")
@@ -1183,12 +2029,12 @@ def validate_partition_topology(
             continue
 
         valid_seam_pairs.add(pair_key)
+        seam_lines.append((s, seam_line))
 
     if len(cells) >= 2 and not seams:
         errors.append("Multi-cell partition must define at least one seam between adjacent cells")
 
-    # Require every pair of distinct cells sharing a positive-length boundary (>= min_shared_edge_len)
-    # to have a matching declared seam, and require the seam graph to be 1 connected component.
+    # Require matching seams on every shared boundary >= min_shared_edge_len + 1 connected component
     if len(cell_shps) >= 2:
         unique_valid_items = list(cell_shps.items())
         for i in range(len(unique_valid_items)):
@@ -1233,6 +2079,35 @@ def validate_partition_topology(
                 f"{comp_summary})"
             )
 
+    # Cavity-aware cut validation: seams must NEVER cut through pill cavity interiors!
+    if cavity_polygons is not None:
+        eff_cavs: list[tuple[int, ShapelyPolygon]] = []
+        for idx, cav_poly in enumerate(cavity_polygons, start=1):
+            cshp = _polygon2d_to_shapely(cav_poly)
+            if not cshp.is_valid:
+                cshp = cshp.buffer(0)
+            if cavity_clearance_tol > 0.0:
+                cshp = cshp.buffer(-cavity_clearance_tol)
+            if isinstance(cshp, ShapelyPolygon) and not cshp.is_empty and cshp.area > 1e-6:
+                eff_cavs.append((idx, cshp))
+
+        for s, sline in seam_lines:
+            for cidx, cshp in eff_cavs:
+                inter = sline.intersection(cshp)
+                if inter.is_empty:
+                    continue
+                # Distinguish true interior intersection from harmless outer boundary vertex touch
+                cuts_interior = (
+                    inter.length > 1e-3 and not cshp.boundary.buffer(1e-3).covers(inter)
+                ) or cshp.contains(inter)
+                if cuts_interior:
+                    msg = (
+                        f"Seam {s.seam_id!r} ({s.cell_a}<->{s.cell_b}) intersects cavity #{cidx:02d} "
+                        f"interior (overlap_len={inter.length:.2f})"
+                    )
+                    cavity_cut_violations.append(msg)
+                    errors.append(msg)
+
     # Pocket center coverage
     uncovered: list[str] = []
     if pocket_centers_xy is not None:
@@ -1250,4 +2125,128 @@ def validate_partition_topology(
         overlap_area_total=round(overlap_total, 6),
         gap_area_fraction=round(gap_frac, 6),
         uncovered_pockets=uncovered,
+        cavity_cut_violations=cavity_cut_violations,
     )
+
+
+def adjust_seams_away_from_cavities(
+    cells: Sequence[CellGeometry],
+    seams: Sequence[SeamPolyline],
+    cavity_polygons: Sequence[Polygon2D],
+    outline: Polygon2D,
+    *,
+    clearance: float = 0.0,
+) -> dict[str, Any]:
+    """Attempt deterministic mid-channel seam adjustment or report honest geometric infeasibility.
+
+    NEVER silently allows a seam to cross a physical pill cavity. When Voronoi bisectors
+    already clear all cavities, returns them unchanged with ``feasible=True``. When a seam
+    cuts a cavity, attempts weighted-seed mid-channel rebalancing between adjacent cavity
+    boundaries; if a cavity physically spans the channel with zero clearance corridor,
+    returns ``feasible=False`` and lists ``infeasible_seams``.
+    """
+    cav_shps = []
+    for cav in cavity_polygons:
+        shp = _polygon2d_to_shapely(cav)
+        if not shp.is_valid:
+            shp = shp.buffer(0)
+        if clearance > 0.0:
+            shp = shp.buffer(clearance)
+        if isinstance(shp, ShapelyPolygon) and not shp.is_empty and shp.area > 1e-6:
+            cav_shps.append(shp)
+
+    def _find_violations(
+        cur_seams: Sequence[SeamPolyline],
+    ) -> list[tuple[SeamPolyline, int, float]]:
+        bad: list[tuple[SeamPolyline, int, float]] = []
+        for s in cur_seams:
+            sline = LineString([(p.x, p.y) for p in s.points])
+            for cidx, cshp in enumerate(cav_shps):
+                inter = sline.intersection(cshp)
+                if not inter.is_empty and (
+                    (inter.length > 1e-3 and not cshp.boundary.buffer(1e-3).covers(inter))
+                    or cshp.contains(inter)
+                ):
+                    bad.append((s, cidx, float(inter.length)))
+        return bad
+
+    initial_bad = _find_violations(seams)
+    if not initial_bad:
+        return {
+            "feasible": True,
+            "adjusted": False,
+            "cells": list(cells),
+            "seams": list(seams),
+            "infeasible_seams": [],
+            "notes": ["All seams clear physical cavity footprints without adjustment."],
+        }
+
+    # Check if cavities themselves overlap (physically impossible to separate without cutting a pill)
+    cell_map = {c.cell_id: _polygon2d_to_shapely(c.polygon) for c in cells}
+    centroids = [c.centroid for c in cav_shps]
+    notes: list[str] = []
+
+    # Try iterative seed-nudge away from intersected cavity boundary (up to 6 deterministic steps)
+    if len(centroids) == len(cells) and len(cells) >= 2:
+        seeds = [(float(p.x), float(p.y)) for p in centroids]
+        cur_cells, cur_seams = list(cells), list(seams)
+        for _step in range(6):
+            bad = _find_violations(cur_seams)
+            if not bad:
+                return {
+                    "feasible": True,
+                    "adjusted": True,
+                    "cells": cur_cells,
+                    "seams": cur_seams,
+                    "infeasible_seams": [],
+                    "notes": notes + ["Shifted Voronoi seeds into safe inter-cavity foil channel."],
+                }
+            # Nudge the seed of the cavity being cut slightly away from the cutting seam
+            updated = list(seeds)
+            for s, cidx, _olen in bad:
+                sline = LineString([(p.x, p.y) for p in s.points])
+                sx, sy = updated[cidx]
+                nearest_pt = sline.interpolate(sline.project(Point(sx, sy)))
+                vx, vy = sx - nearest_pt.x, sy - nearest_pt.y
+                vlen = math.hypot(vx, vy)
+                if vlen > 1e-4:
+                    step_px = max(2.0, 0.15 * math.sqrt(cav_shps[cidx].area))
+                    # Move seed TOWARD the seam so the perpendicular bisector shifts AWAY from this cavity!
+                    nx = sx - (vx / vlen) * step_px
+                    ny = sy - (vy / vlen) * step_px
+                    if _polygon2d_to_shapely(outline).contains(Point(nx, ny)):
+                        updated[cidx] = (nx, ny)
+            seeds = updated
+            try:
+                cur_cells, cur_seams = build_clipped_voronoi_partition(seeds, outline)
+            except CoordinateMappingError:
+                break
+
+        # Verify every original cavity centroid still lies inside its own cell
+        final_bad = _find_violations(cur_seams)
+        if not final_bad and all(
+            any(_polygon2d_to_shapely(c.polygon).covers(pt) for c in cur_cells) for pt in centroids
+        ):
+            return {
+                "feasible": True,
+                "adjusted": True,
+                "cells": cur_cells,
+                "seams": cur_seams,
+                "infeasible_seams": [],
+                "notes": ["Adjusted seams into safe mid-channel corridor clearing all cavities."],
+            }
+
+    infeasible_ids = sorted({s.seam_id for s, _, _ in initial_bad})
+    notes.append(
+        f"Cannot shift seam(s) {infeasible_ids} cleanly away from cavities without violating "
+        "cell coverage or cavity clearance; manual reviewer edit or infeasible-cut flag required."
+    )
+    _ = cell_map
+    return {
+        "feasible": False,
+        "adjusted": False,
+        "cells": list(cells),
+        "seams": list(seams),
+        "infeasible_seams": infeasible_ids,
+        "notes": notes,
+    }

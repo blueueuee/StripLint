@@ -17,12 +17,16 @@ from backend.vision.geometry import (
 from backend.vision.pocket_geometry import (
     DIHEDRAL_TRANSFORMS,
     DihedralTransform,
+    PocketProposal,
+    adjust_seams_away_from_cavities,
     apply_dihedral_transform_point,
     build_clipped_voronoi_partition,
     detect_pocket_proposals,
     detect_strip_quad,
     dihedral_homography,
+    project_pockets_to_foil,
     validate_partition_topology,
+    warp_front_to_foil_overlay,
 )
 from shared.schemas.enums import EvidenceLevel
 from shared.schemas.geometry import CellGeometry, Point2D, Polygon2D, SeamPolyline
@@ -651,3 +655,311 @@ def test_detect_pocket_proposals_row_cluster_ordering_stays_left_to_right() -> N
     for r in range(5):
         row_u = [p.u_norm for p in res.proposals[r * 5 : (r + 1) * 5]]
         assert row_u == sorted(row_u), f"Row {r} out of left-to-right order: {row_u}"
+
+
+# ---------------------------------------------------------------------------
+# 4. Stage 5 Multi-Signal Strip Segmentation, Cavity Footprints, Registration & Cuts
+# ---------------------------------------------------------------------------
+def test_detect_strip_quad_resists_illumination_gradient_right_glare_and_interior_label() -> None:
+    # Build dark desk with strong vertical overhead-lamp gradient + right-edge specular glare band
+    h, w = 900, 600
+    yy, xx = np.mgrid[0:h, 0:w]
+    desk_val = np.clip(95.0 - 75.0 * (yy / float(h)), 15.0, 105.0)
+    # Add smooth bright specular reflection band along the right edge (x=520..599, L~110)
+    right_glare = np.where(xx >= 515, 45.0, 0.0)
+    bg = np.clip(desk_val + right_glare, 0, 255).astype(np.uint8)
+    img = np.stack([bg, bg, bg], axis=-1)
+
+    # Place bright knurled silver foil strip in [90..430] x [160..700]
+    strip = _make_knurled_foil_strip(
+        w, h, (90, 160, 340, 540), bg_rgb=(25, 25, 25), foil_base_rgb=(196, 198, 202), knurl_amp=22
+    )
+    img[160:700, 90:430] = strip[160:700, 90:430]
+    # Add a vivid red printed interior label inside the strip (MUST NOT be mistaken for whole strip!)
+    cv2.rectangle(img, (130, 380), (390, 460), (210, 38, 42), thickness=-1)
+
+    quad = detect_strip_quad(img)
+    assert quad.found is True
+    assert quad.touches_image_border is False
+    assert quad.cropped_review_required is False
+    assert len(quad.physical_outline_px) >= 4
+    xs = [p[0] for p in quad.corners_tl_tr_br_bl]
+    ys = [p[1] for p in quad.corners_tl_tr_br_bl]
+    # Must stop tightly at physical foil right edge ~430 (NOT expand into right desk glare x=599!)
+    assert max(xs) < 465.0
+    assert min(xs) == pytest.approx(90.0, abs=25.0)
+    assert min(ys) == pytest.approx(160.0, abs=25.0)
+    assert max(ys) == pytest.approx(700.0, abs=25.0)
+    assert quad.quality_diagnostics["perim_bg_contamination"] < 0.20
+
+
+def test_detect_strip_quad_flags_cropped_image_border_contact() -> None:
+    # Strip flush with left image border x=0
+    img = _make_knurled_foil_strip(600, 700, (0, 120, 420, 460))
+    quad = detect_strip_quad(img)
+    assert quad.found is True
+    assert quad.touches_image_border is True
+    assert "left" in quad.border_contact_edges
+    assert quad.cropped_review_required is True
+
+
+def test_detect_pocket_proposals_emits_actual_cavity_contours_shapes_and_size_discrepancy() -> None:
+    img = _make_knurled_foil_strip(700, 1000, (100, 100, 500, 800))
+    for r in range(4):
+        for c in range(3):
+            cx = 100 + int((c + 0.5) * 500 / 3)
+            cy = 100 + int((r + 0.5) * 800 / 4)
+            # Make one pocket deliberately much larger (>35% area discrepancy)
+            if (r, c) == (1, 1):
+                _draw_pocket_dome(img, cx, cy, 66, 74)
+            else:
+                _draw_pocket_dome(img, cx, cy, 46, 52)
+
+    res = detect_pocket_proposals(img)
+    assert len(res.proposals) == 12
+    for p in res.proposals:
+        assert len(p.contour_points_front_px) >= 4
+        assert len(p.contour_points_norm) >= 4
+        assert p.shape_kind in ("circle", "ellipse", "oblong", "rounded_rect", "irregular")
+    assert any(p.size_discrepancy_flagged for p in res.proposals)
+
+
+@pytest.mark.parametrize("transform", DIHEDRAL_TRANSFORMS)
+def test_project_pockets_to_foil_full_polygons_and_aspect_swap(
+    transform: DihedralTransform,
+) -> None:
+    p1 = PocketProposal(
+        pocket_id="P01",
+        x_front_px=150.0,
+        y_front_px=200.0,
+        u_norm=0.25,
+        v_norm=0.25,
+        rx_norm=0.08,
+        ry_norm=0.12,
+        angle_deg=0.0,
+        confidence=0.92,
+        source="multi_cue_cv",
+        shape_kind="oblong",
+        contour_points_norm=[
+            (0.17, 0.13),
+            (0.33, 0.13),
+            (0.33, 0.37),
+            (0.17, 0.37),
+        ],
+    )
+    p2 = PocketProposal(
+        pocket_id="P02",
+        x_front_px=450.0,
+        y_front_px=600.0,
+        u_norm=0.75,
+        v_norm=0.75,
+        rx_norm=0.08,
+        ry_norm=0.12,
+        angle_deg=0.0,
+        confidence=0.92,
+        source="multi_cue_cv",
+        shape_kind="oblong",
+        contour_points_norm=[
+            (0.67, 0.63),
+            (0.83, 0.63),
+            (0.83, 0.87),
+            (0.67, 0.87),
+        ],
+    )
+    # Landscape foil quad to exercise 90/270/transpose aspect swap cleanly
+    foil_quad = [(80.0, 120.0), (880.0, 130.0), (870.0, 630.0), (90.0, 620.0)]
+    projected, reg_val = project_pockets_to_foil([p1, p2], (500.0, 800.0), foil_quad, transform)
+    assert len(projected) == 2
+    assert reg_val.valid is True
+    assert reg_val.round_trip_max_error_px < 1e-2
+    assert reg_val.outside_foil_pockets == []
+    assert reg_val.overlapping_cavity_pairs == []
+    assert len(projected[0]["polygon_foil_rectified_px"]) == 4
+    assert len(projected[0]["polygon_foil_image_px"]) == 4
+
+
+def test_project_pockets_to_foil_flags_outside_overlapping_and_implausible_without_clipping() -> (
+    None
+):
+    foil_quad = [(50.0, 50.0), (450.0, 50.0), (450.0, 450.0), (50.0, 450.0)]
+    # Overlapping pair + one protruding past foil edge (via rx_norm ellipse fallback)
+    p_out = PocketProposal(
+        pocket_id="P_OUT",
+        x_front_px=10.0,
+        y_front_px=10.0,
+        u_norm=0.02,
+        v_norm=0.02,
+        rx_norm=0.10,
+        ry_norm=0.10,
+        angle_deg=0.0,
+        confidence=0.8,
+        source="multi_cue_cv",
+    )
+    p_ov_a = PocketProposal(
+        pocket_id="P_A",
+        x_front_px=200.0,
+        y_front_px=200.0,
+        u_norm=0.50,
+        v_norm=0.50,
+        rx_norm=0.12,
+        ry_norm=0.12,
+        angle_deg=0.0,
+        confidence=0.9,
+        source="multi_cue_cv",
+        contour_points_norm=[(0.38, 0.38), (0.62, 0.38), (0.62, 0.62), (0.38, 0.62)],
+    )
+    p_ov_b = PocketProposal(
+        pocket_id="P_B",
+        x_front_px=220.0,
+        y_front_px=220.0,
+        u_norm=0.55,
+        v_norm=0.55,
+        rx_norm=0.12,
+        ry_norm=0.12,
+        angle_deg=0.0,
+        confidence=0.9,
+        source="multi_cue_cv",
+        contour_points_norm=[(0.43, 0.43), (0.67, 0.43), (0.67, 0.67), (0.43, 0.67)],
+    )
+    projected, reg_val = project_pockets_to_foil(
+        [p_out, p_ov_a, p_ov_b], (400.0, 400.0), foil_quad, "0deg"
+    )
+    assert reg_val.valid is False
+    assert "P_OUT" in reg_val.outside_foil_pockets
+    assert ("P_A", "P_B") in reg_val.overlapping_cavity_pairs
+    # Verify P_OUT was NOT silently clipped inside [0, 400]
+    min_x = min(pt[0] for pt in projected[0]["polygon_foil_rectified_px"])
+    assert min_x < 0.0
+
+
+def test_warp_front_to_foil_overlay_perspective_rgba_and_orientation() -> None:
+    front = np.zeros((200, 120, 3), dtype=np.uint8)
+    # Paint top-left red and bottom-right blue on front strip
+    front[20:100, 10:60] = (240, 20, 20)
+    front[100:180, 60:110] = (20, 40, 240)
+    foil = np.full((300, 300, 3), 180, dtype=np.uint8)
+    front_quad = [(10.0, 20.0), (110.0, 20.0), (110.0, 180.0), (10.0, 180.0)]
+    foil_quad = [(50.0, 40.0), (250.0, 40.0), (250.0, 240.0), (50.0, 240.0)]
+
+    rgba_0 = warp_front_to_foil_overlay(front, front_quad, foil, foil_quad, "0deg")
+    rgba_h = warp_front_to_foil_overlay(front, front_quad, foil, foil_quad, "h_flip")
+    assert rgba_0.shape == (300, 300, 4)
+    assert rgba_0.dtype == np.uint8
+    # Outside foil quad must be fully transparent (alpha == 0)
+    assert int(rgba_0[5, 5, 3]) == 0
+    assert int(rgba_0[290, 290, 3]) == 0
+    # Inside foil quad must be opaque (alpha == 255)
+    assert int(rgba_0[90, 100, 3]) == 255
+    # Under 0deg, top-left quadrant (y=80, x=90) is red; under h_flip, top-right (y=80, x=210) is red
+    assert int(rgba_0[80, 90, 0]) > 200 and int(rgba_0[80, 210, 0]) < 40
+    assert int(rgba_h[80, 210, 0]) > 200 and int(rgba_h[80, 90, 0]) < 40
+
+
+def test_cavity_aware_cut_validation_and_seam_adjustment() -> None:
+    rev = _make_revision(200.0, 200.0)
+    outline = Polygon2D(
+        points=[
+            Point2D(x=0.0, y=0.0),
+            Point2D(x=200.0, y=0.0),
+            Point2D(x=200.0, y=200.0),
+            Point2D(x=0.0, y=200.0),
+        ]
+    )
+    c1 = CellGeometry(
+        cell_id="C01",
+        polygon=Polygon2D(
+            points=[
+                Point2D(x=0.0, y=0.0),
+                Point2D(x=100.0, y=0.0),
+                Point2D(x=100.0, y=200.0),
+                Point2D(x=0.0, y=200.0),
+            ]
+        ),
+    )
+    c2 = CellGeometry(
+        cell_id="C02",
+        polygon=Polygon2D(
+            points=[
+                Point2D(x=100.0, y=0.0),
+                Point2D(x=200.0, y=0.0),
+                Point2D(x=200.0, y=200.0),
+                Point2D(x=100.0, y=200.0),
+            ]
+        ),
+    )
+    seam = SeamPolyline(
+        seam_id="seam-C01-C02",
+        cell_a="C01",
+        cell_b="C02",
+        points=[Point2D(x=100.0, y=0.0), Point2D(x=100.0, y=200.0)],
+    )
+
+    # 1. Clean cavities well away from x=100 -> PASS
+    cav_clean_1 = Polygon2D(
+        points=[
+            Point2D(x=20, y=60),
+            Point2D(x=70, y=60),
+            Point2D(x=70, y=140),
+            Point2D(x=20, y=140),
+        ]
+    )
+    cav_clean_2 = Polygon2D(
+        points=[
+            Point2D(x=130, y=60),
+            Point2D(x=180, y=60),
+            Point2D(x=180, y=140),
+            Point2D(x=130, y=140),
+        ]
+    )
+    v_ok = validate_partition_topology(
+        [c1, c2], [seam], outline, revision=rev, cavity_polygons=[cav_clean_1, cav_clean_2]
+    )
+    assert v_ok.valid is True
+    assert v_ok.cavity_cut_violations == []
+
+    # 2. Cavity crossing x=100 -> MUST FAIL with cavity_cut_violations!
+    cav_cut_1 = Polygon2D(
+        points=[
+            Point2D(x=65, y=60),
+            Point2D(x=115, y=60),
+            Point2D(x=115, y=140),
+            Point2D(x=65, y=140),
+        ]
+    )
+    cav_right = Polygon2D(
+        points=[
+            Point2D(x=155, y=60),
+            Point2D(x=190, y=60),
+            Point2D(x=190, y=140),
+            Point2D(x=155, y=140),
+        ]
+    )
+    v_bad = validate_partition_topology(
+        [c1, c2], [seam], outline, revision=rev, cavity_polygons=[cav_cut_1, cav_right]
+    )
+    assert v_bad.valid is False
+    assert len(v_bad.cavity_cut_violations) == 1
+    assert "seam-C01-C02" in v_bad.cavity_cut_violations[0]
+
+    # Adjuster shifts seam into safe channel [115..155] cleanly!
+    adj = adjust_seams_away_from_cavities([c1, c2], [seam], [cav_cut_1, cav_right], outline)
+    assert adj["feasible"] is True
+    assert adj["adjusted"] is True
+    v_fixed = validate_partition_topology(
+        adj["cells"], adj["seams"], outline, revision=rev, cavity_polygons=[cav_cut_1, cav_right]
+    )
+    assert v_fixed.valid is True
+    assert v_fixed.cavity_cut_violations == []
+
+    # 3. Physically impossible single cavity spanning x=40..160 -> honestly reports infeasible!
+    cav_giant = Polygon2D(
+        points=[
+            Point2D(x=40, y=60),
+            Point2D(x=160, y=60),
+            Point2D(x=160, y=140),
+            Point2D(x=40, y=140),
+        ]
+    )
+    adj_inf = adjust_seams_away_from_cavities([c1, c2], [seam], [cav_giant], outline)
+    assert adj_inf["feasible"] is False
+    assert "seam-C01-C02" in adj_inf["infeasible_seams"]

@@ -400,11 +400,17 @@ def _group_baseline_movable(
     *,
     geometry_unit: GeometryUnit = "mm",
     profile_unit: PhysicalUnit | None = None,
+    text_templates: Sequence[TextTemplate] | None = None,
 ) -> list[tuple[str, list[Instance]]]:
     """Group baseline movable instances cleanly even when semantic_group or cell_hint is omitted."""
-    anchor_polys = [
+    tpl_fields_by_id: dict[str, set[FieldType]] = (
+        {t.template_id: set(t.fields) for t in text_templates} if text_templates else {}
+    )
+    anchor_entries = [
         (
             a.anchor_id,
+            a.layer,
+            set(a.allowed_template_ids),
             scale_polygon_to_geometry_units(
                 a.polygon, profile_unit, geometry_unit, field_name="anchor.polygon"
             )
@@ -420,14 +426,34 @@ def _group_baseline_movable(
             key = f"grp:{inst.semantic_group}"
         else:
             ipoly = _poly_to_shapely(inst.polygon)
-            hit_anc = next(
-                (
-                    aid
-                    for aid, ap in anchor_polys
-                    if _is_covered(ap, ipoly, geometry_unit=geometry_unit)
-                ),
-                None,
-            )
+            hit_anc: str | None = None
+            for aid, alayer, allowed_ids, ap in anchor_entries:
+                if alayer != inst.layer:
+                    continue
+                if (
+                    allowed_ids
+                    and tpl_fields_by_id
+                    and not any(
+                        inst.type in tpl_fields_by_id[tid]
+                        for tid in allowed_ids
+                        if tid in tpl_fields_by_id
+                    )
+                ):
+                    continue
+                if _is_covered(ap, ipoly, geometry_unit=geometry_unit):
+                    hit_anc = aid
+                    break
+            if hit_anc is None:
+                # Fallback to any same-layer covering anchor if template filter was empty
+                hit_anc = next(
+                    (
+                        aid
+                        for aid, alayer, _, ap in anchor_entries
+                        if alayer == inst.layer
+                        and _is_covered(ap, ipoly, geometry_unit=geometry_unit)
+                    ),
+                    None,
+                )
             if hit_anc is not None:
                 key = f"anc:{hit_anc}"
             elif inst.cell_hint:
@@ -467,6 +493,7 @@ def _synthesize_candidates(
         process_profile.anchors,
         geometry_unit=geometry_unit,
         profile_unit=process_profile.unit,
+        text_templates=process_profile.text_templates,
     )
     orig_group_polys: list[tuple[str, set[FieldType], list[Polygon]]] = [
         (gkey, {m.type for m in members}, [_poly_to_shapely(m.polygon) for m in members])
@@ -1456,14 +1483,23 @@ def run_budget(request: BudgetRequest) -> BudgetResponse:
         request.process_profile.anchors,
         geometry_unit=request.geometry.unit,
         profile_unit=request.process_profile.unit,
+        text_templates=request.process_profile.text_templates,
     )
     base_block_count = len(base_groups)
 
-    # Max single-template area per layer for relaxing layer caps during sweep (never cross-layer pooled)
-    max_tpl_area_by_layer: dict[str, float] = {}
+    # Per-step template area relaxation per layer (never cross-layer pooled):
+    # sum of max allocated area per distinct template field-set on that layer so
+    # multi-template layers (e.g. independent NAME + STRENGTH on registered_artwork)
+    # can add +1 copy of each field per budget step while single-packet layers stay identical.
+    tpl_area_by_layer_fieldset: dict[tuple[str, frozenset[FieldType]], float] = {}
     for tpl in request.process_profile.text_templates:
-        lk = tpl.layer.value
-        max_tpl_area_by_layer[lk] = max(max_tpl_area_by_layer.get(lk, 0.0), tpl.allocated_area_mm2)
+        key = (tpl.layer.value, frozenset(tpl.fields))
+        tpl_area_by_layer_fieldset[key] = max(
+            tpl_area_by_layer_fieldset.get(key, 0.0), tpl.allocated_area_mm2
+        )
+    step_area_by_layer: dict[str, float] = defaultdict(float)
+    for (lk, _), area_mm2 in tpl_area_by_layer_fieldset.items():
+        step_area_by_layer[lk] += area_mm2
 
     # Compute true baseline area per layer (from area_limits_mm2 if set, else actual baseline movable usage)
     _, actual_base_area_by_layer = _compute_used_area_by_layer(
@@ -1471,7 +1507,7 @@ def run_budget(request: BudgetRequest) -> BudgetResponse:
     )
     base_allowance_by_layer: dict[str, float] = {
         lk: request.process_profile.area_limits_mm2.get(lk, actual_base_area_by_layer.get(lk, 0.0))
-        for lk in (set(request.process_profile.area_limits_mm2) | set(max_tpl_area_by_layer))
+        for lk in (set(request.process_profile.area_limits_mm2) | set(step_area_by_layer))
     }
 
     capped_max_extra = min(
@@ -1502,7 +1538,7 @@ def run_budget(request: BudgetRequest) -> BudgetResponse:
             for rb in request.process_profile.repetition_bounds
         ]
         relaxed_areas = {
-            lk: lim + extra * max_tpl_area_by_layer.get(lk, 0.0)
+            lk: lim + extra * step_area_by_layer.get(lk, 0.0)
             for lk, lim in request.process_profile.area_limits_mm2.items()
         }
         relaxed_prof = request.process_profile.model_copy(
