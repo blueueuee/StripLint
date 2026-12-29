@@ -12,11 +12,15 @@ Strictly offline and non-regulatory:
 from __future__ import annotations
 
 import math
+import re
+import unicodedata
 from collections import Counter, defaultdict
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any, Literal
 
+import cv2
+import numpy as np
 from pydantic import BaseModel, ConfigDict, Field
 from shapely.geometry import Polygon as ShapelyPolygon
 from shapely.geometry import box as shapely_box
@@ -27,10 +31,18 @@ from backend.engine.audit import (
     run_audit,
 )
 from backend.engine.containment import _poly_to_shapely, _unit_scale, to_geometry_units
-from backend.engine.solver import _compute_used_area_by_layer, run_budget, run_optimize
+from backend.engine.solver import (
+    _compute_used_area_by_layer,
+    _group_baseline_movable,
+    _synthesize_candidates,
+    run_budget,
+    run_optimize,
+)
 from backend.engine.topology import SeparationEventSpec, evaluate_custom_selection
 from backend.engine.validate import validate_design
+from backend.vision.ocr_evidence import is_incomplete_fragment_text
 from backend.vision.reviewer_workflow import ConfirmedDesignHandoff
+from backend.vision.types import VisionValidationReport
 from shared.schemas import (
     AnchorSite,
     AuditPlan,
@@ -42,6 +54,8 @@ from shared.schemas import (
     DesignSnapshot,
     EventOutcome,
     EvidenceLevel,
+    ExecutionMode,
+    ExtractResponse,
     FieldOutcomeState,
     FieldType,
     Instance,
@@ -53,10 +67,12 @@ from shared.schemas import (
     PlacementPermission,
     Point2D,
     Polygon2D,
+    PopulationProfile,
     ProcessProfile,
     RepetitionBounds,
     ReviewState,
     ScarcityBound,
+    SeamPolyline,
     SolverProofStatus,
     SourceRevision,
     StripGeometry,
@@ -64,6 +80,7 @@ from shared.schemas import (
     Transform2D,
     ValidateRequest,
     ValidateResponse,
+    WorkloadLimits,
     compute_canonical_digest,
 )
 from shared.schemas.fixtures.builder import build_canonical_2x5_design, build_grid_geometry
@@ -128,6 +145,7 @@ def _default_measured_vs_assumed() -> dict[str, Literal["measured", "assumed"]]:
         "strip_height_mm": "assumed",
         "pocket_margin_mm": "assumed",
         "printable_margin_mm": "assumed",
+        "allow_printing_over_cavities": "assumed",
         "reserved_zones_mm": "assumed",
         "field_templates": "assumed",
         "layer_area_limits_mm2": "assumed",
@@ -194,6 +212,7 @@ class HypotheticalRedesignAssumptions(BaseModel):
     grouped_packet_height_mm: float | None = Field(default=None, gt=0.0)
     grouped_packet_area_mm2: float | None = Field(default=None, gt=0.0)
     placement_granularity: PlacementGranularity = "independent_fields"
+    allow_printing_over_cavities: bool = True
     allow_relocation_of_existing: bool = True
     layer_area_limits_mm2: dict[str, float] = Field(default_factory=dict)
     clearance_um: int = Field(default=0, ge=0)
@@ -358,7 +377,7 @@ def _scale_polygon(
 
 def _format_placeholder(raw_value: str) -> str:
     cleaned = raw_value.strip()
-    if cleaned.startswith(SYNTHETIC_PLACEHOLDER_PREFIX):
+    if cleaned.startswith((SYNTHETIC_PLACEHOLDER_PREFIX, "[SYNTHETIC_PLACEHOLDER:")):
         return cleaned
     return f"{SYNTHETIC_PLACEHOLDER_PREFIX} {cleaned}"
 
@@ -679,12 +698,17 @@ def build_design_simulation_snapshot(
                 )
             )
 
-    # 3. Generate valid candidate AnchorSites inside printable cell areas (checking keep-outs & reserved zones)
+    # 3. Generate valid candidate AnchorSites inside printable cell areas
+    #    Note: cutting-seam cavity keep-outs (cell.pocket_keep_out) are ALWAYS preserved on
+    #    sim_geometry. When allow_printing_over_cavities=True (lidding-foil default), print
+    #    anchors may overlap cavity domes while still respecting outer margins, reserved zones,
+    #    and clearance; when False, cavity domes are strictly excluded from print anchors too.
     clearance_mm = assumptions.clearance_um / 1000.0
     reserved_polys = [_poly_to_shapely(rz) for rz in assumptions.reserved_zones_mm]
     anchors: list[AnchorSite] = []
     fit_warnings: list[str] = []
     anchor_count_by_field: dict[str, int] = {ft.value: 0 for ft in FieldType}
+    printable_by_cell: dict[str, Any] = {}
 
     for cell in scaled_cells:
         cpoly = cell_poly_map[cell.cell_id]
@@ -694,7 +718,7 @@ def build_design_simulation_snapshot(
             else cpoly
         )
         ko_bounds: tuple[float, float, float, float] | None = None
-        if cell.pocket_keep_out is not None:
+        if not assumptions.allow_printing_over_cavities and cell.pocket_keep_out is not None:
             ko_poly = _poly_to_shapely(cell.pocket_keep_out)
             ko_buf = (
                 ko_poly.buffer(assumptions.pocket_margin_mm, join_style="mitre")
@@ -705,6 +729,7 @@ def build_design_simulation_snapshot(
             printable = printable.difference(ko_buf)
         for rz_poly in reserved_polys:
             printable = printable.difference(rz_poly)
+        printable_by_cell[cell.cell_id] = printable
 
         occupied_by_layer: dict[LayerType, list[ShapelyPolygon]] = defaultdict(list)
         for tpl in text_templates:
@@ -797,9 +822,16 @@ def build_design_simulation_snapshot(
             synthetic_placeholders_used[inst.type.value] = ph
             confirmed_visible_fields.add(inst.type)
 
-        # Determine safe permission: LOCKED unless relocation allowed AND instance sits inside an anchor
+        # Determine safe permission: when allow_relocation_of_existing=True and the instance is
+        # an editable VISIBLE mark (not PROTECTED_FIXTURE), keep it MOVABLE by either matching an
+        # existing anchor or adding an admissible original-site anchor within its cell margins so
+        # the solver can genuinely keep OR relocate it (never forcing LOCKED solely due to slot shift).
         perm = PlacementPermission.LOCKED
-        if assumptions.allow_relocation_of_existing and obs_state == ObservationState.VISIBLE:
+        if (
+            assumptions.allow_relocation_of_existing
+            and obs_state == ObservationState.VISIBLE
+            and inst.layer != LayerType.PROTECTED_FIXTURE
+        ):
             fitting_anc = next(
                 (
                     anc
@@ -811,10 +843,63 @@ def build_design_simulation_snapshot(
             if fitting_anc is not None:
                 perm = PlacementPermission.MOVABLE
             else:
-                fit_warnings.append(
-                    f"Existing instance {inst.instance_id!r} ({inst.type.value}) lies outside "
-                    "generated candidate anchors; kept LOCKED in simulation."
+                # Try to synthesize an admissible original-site anchor inside the cell's printable region
+                matched_tpl = next(
+                    (t for t in text_templates if t.layer == inst.layer and inst.type in t.fields),
+                    None,
                 )
+                cell_printable = printable_by_cell.get(cell_hint) if cell_hint else None
+                added_orig = False
+                if (
+                    matched_tpl is not None
+                    and cell_printable is not None
+                    and not cell_printable.is_empty
+                ):
+                    ix0, iy0, ix1, iy1 = sp_shapely.bounds
+                    pbx0, pby0, pbx1, pby1 = cell_printable.bounds
+                    aw = max(ix1 - ix0, matched_tpl.width)
+                    ah = max(iy1 - iy0, matched_tpl.height)
+                    if aw <= (pbx1 - pbx0) + 1e-6 and ah <= (pby1 - pby0) + 1e-6:
+                        cx0 = min(ix0, max(pbx0, 0.5 * (ix0 + ix1) - 0.5 * aw))
+                        cx0 = max(pbx0, min(cx0, pbx1 - aw))
+                        cy0 = min(iy0, max(pby0, 0.5 * (iy0 + iy1) - 0.5 * ah))
+                        cy0 = max(pby0, min(cy0, pby1 - ah))
+                        orig_box = shapely_box(cx0, cy0, cx0 + aw, cy0 + ah)
+                        if cell_printable.buffer(1e-6).covers(orig_box) and orig_box.buffer(
+                            1e-6
+                        ).covers(sp_shapely):
+                            orig_anc = AnchorSite(
+                                anchor_id=f"anc-orig-{cell_hint}-{inst.instance_id}",
+                                cell_id=cell_hint,
+                                layer=matched_tpl.layer,
+                                polygon=_rect(cx0, cy0, cx0 + aw, cy0 + ah),
+                                allowed_template_ids=[matched_tpl.template_id],
+                            )
+                            anchors.append(orig_anc)
+                            for ft_m in matched_tpl.fields:
+                                anchors_by_layer_field[(orig_anc.layer, ft_m)].append(
+                                    (orig_anc, orig_box)
+                                )
+                                anchor_count_by_field[ft_m.value] += 1
+                            perm = PlacementPermission.MOVABLE
+                            added_orig = True
+                if not added_orig:
+                    # Even if the raw photo box straddles a Voronoi seam or is rotated/vertical
+                    # so no single-cell original-site anchor encloses it, keep it MOVABLE when
+                    # valid candidate anchors exist on its layer so relocation mode can move it
+                    # cleanly off the seam into an approved cell anchor (never forcing LOCKED!).
+                    if anchors_by_layer_field.get((inst.layer, inst.type)):
+                        perm = PlacementPermission.MOVABLE
+                        fit_warnings.append(
+                            f"Existing instance {inst.instance_id!r} ({inst.type.value}) straddles "
+                            "margins or differs in orientation from default template; kept MOVABLE "
+                            "for relocation into approved cell anchors."
+                        )
+                    else:
+                        fit_warnings.append(
+                            f"Existing instance {inst.instance_id!r} ({inst.type.value}) has no "
+                            "candidate anchor on its layer; kept LOCKED in simulation."
+                        )
 
         sim_instances.append(
             Instance(
@@ -881,7 +966,7 @@ def build_design_simulation_snapshot(
             )
 
     # 5. Build ProcessProfile (baseline area_limits_mm2 & repetition_bounds matching baseline counts)
-    _, base_movable_area = _compute_used_area_by_layer(
+    base_movable_area = _compute_allocated_area_by_layer(
         sim_instances, text_templates, geometry_unit="mm"
     )
     active_layers = sorted({t.layer.value for t in text_templates})
@@ -978,7 +1063,8 @@ def build_design_simulation_snapshot(
         instances=sim_instances,
         process_profile=sim_profile,
     )
-    sim_plan = AuditPlan(
+    sim_plan = select_auto_audit_plan(
+        sim_geometry,
         plan_id=f"plan-sim-{handoff.strip_id}-{assumptions.placement_granularity}",
         joint_scenarios=_build_joint_scenarios(assumptions),
     )
@@ -992,6 +1078,7 @@ def build_design_simulation_snapshot(
         "scale_evidence": _SCALE_EVIDENCE_SIMULATION,
         "strip_dimensions_mm": [assumptions.strip_width_mm, assumptions.strip_height_mm],
         "placement_granularity": assumptions.placement_granularity,
+        "allow_printing_over_cavities": assumptions.allow_printing_over_cavities,
         "allow_relocation_of_existing": assumptions.allow_relocation_of_existing,
         "measured_vs_assumed": dict(assumptions.measured_vs_assumed),
         "synthetic_placeholders_used": synthetic_placeholders_used,
@@ -1491,6 +1578,63 @@ def run_redesign_optimization(
     assert base_profile is not None
     eff_allow_reloc = False if fixed_sites_only else allow_relocation
 
+    # When relocation is disabled (fixed_sites_only=True or allow_relocation=False),
+    # freeze any baseline MOVABLE group lacking a matching candidate slot (grouped via
+    # semantic_group just like the solver!) back to LOCKED so grouped 4-field packets
+    # (e.g. canonical CG) stay intact while unanchored seam-straddling photo boxes stay
+    # locked without spurious INFEASIBLE. Subtract any newly-locked movable area from
+    # area_limits_mm2 so locked slack cannot pay for unpaid extra copies.
+    if not eff_allow_reloc and base_profile.anchors:
+        movable_base = [
+            i
+            for i in base_snap.instances
+            if i.review_state != ReviewState.REJECTED and i.permission != PlacementPermission.LOCKED
+        ]
+        orig_groups = _group_baseline_movable(
+            movable_base,
+            base_profile.anchors,
+            geometry_unit=base_snap.geometry.unit,
+            profile_unit=base_profile.unit,
+            text_templates=base_profile.text_templates,
+        )
+        _, _, orig_group_matches = _synthesize_candidates(
+            base_snap.instances, base_profile, geometry_unit=base_snap.geometry.unit
+        )
+        unmatched_ids = {
+            m.instance_id
+            for (_, members), matches in zip(orig_groups, orig_group_matches, strict=True)
+            if not matches
+            for m in members
+        }
+        if unmatched_ids:
+            _, old_mov_area = _compute_used_area_by_layer(
+                base_snap.instances,
+                base_profile.text_templates,
+                geometry_unit=base_snap.geometry.unit,
+            )
+            fixed_insts = [
+                i.model_copy(update={"permission": PlacementPermission.LOCKED})
+                if i.instance_id in unmatched_ids
+                else i
+                for i in base_snap.instances
+            ]
+            _, new_mov_area = _compute_used_area_by_layer(
+                fixed_insts,
+                base_profile.text_templates,
+                geometry_unit=base_snap.geometry.unit,
+            )
+            adj_limits = {
+                lk: max(
+                    new_mov_area.get(lk, 0.0),
+                    lim - max(0.0, old_mov_area.get(lk, 0.0) - new_mov_area.get(lk, 0.0)),
+                )
+                for lk, lim in base_profile.area_limits_mm2.items()
+            }
+            base_profile = base_profile.model_copy(update={"area_limits_mm2": adj_limits})
+            base_snap = base_snap.model_copy(
+                update={"instances": fixed_insts, "process_profile": base_profile}
+            )
+
     eff_plan = (
         sim.plan
         if protect_floors
@@ -1844,4 +1988,862 @@ def compare_fragment_before_after(
         regressed_joint=(eo_base.joint_passes and not eo_opt.joint_passes),
         recovered_outgoing=(not eo_base.outgoing_passes and eo_opt.outgoing_passes),
         regressed_outgoing=(eo_base.outgoing_passes and not eo_opt.outgoing_passes),
+    )
+
+
+# ---------------------------------------------------------------------------
+# 5. Stage 5B: Smart Review Summary, Auto Workload Routing, & Provisional Real-Photo Redesign
+# ---------------------------------------------------------------------------
+SmartReviewCategory = Literal[
+    "consistent_fields",
+    "ambiguous_characters",
+    "truncated_fragments",
+    "possible_aliases",
+    "geometry_uncertainties",
+    "ruler_uncertainties",
+    "simulation_assumptions",
+]
+
+
+class SmartReviewGroup(BaseModel):
+    """Concise grouped review item replacing tedious repetitive per-box triage."""
+
+    model_config = ConfigDict(frozen=True)
+
+    group_id: str
+    category: SmartReviewCategory
+    title: str
+    severity: Literal["info", "warning", "action_required"]
+    requires_action: bool
+    item_count: int = Field(ge=0)
+    items: list[dict[str, Any]] = Field(default_factory=list)
+    recommended_action: str
+
+
+class SmartReviewSummary(BaseModel):
+    """Grouped human-review digest across OCR, geometry, ruler scale, and simulation assumptions."""
+
+    model_config = ConfigDict(frozen=True)
+
+    strip_id: str | None = None
+    evidence_level: EvidenceLevel = EvidenceLevel.PHOTO_AUDIT
+    groups: list[SmartReviewGroup] = Field(default_factory=list)
+    required_actions_count: int = Field(ge=0)
+    warnings_count: int = Field(ge=0)
+    consistent_field_counts: dict[str, int] = Field(default_factory=dict)
+    unresolved_fields: list[str] = Field(default_factory=list)
+    summary_bullets: list[str] = Field(default_factory=list)
+    disclaimer: str = _NON_REGULATORY_DISCLAIMER
+
+
+class ProvisionalAutoAnalysisResult(BaseModel):
+    """Explicitly labeled provisional end-to-end real-photo analysis (human_confirmed=False)."""
+
+    model_config = ConfigDict(frozen=True)
+
+    strip_id: str
+    provisional_label: Literal["PROVISIONAL_HYPOTHETICAL_SIMULATION"] = (
+        "PROVISIONAL_HYPOTHETICAL_SIMULATION"
+    )
+    evidence_level: EvidenceLevel = EvidenceLevel.DESIGN_SIMULATION
+    human_confirmed: Literal[False] = False
+    measurement_source: str
+    strip_width_mm: float = Field(gt=0.0)
+    strip_height_mm: float = Field(gt=0.0)
+    pocket_count: int = Field(ge=0)
+    selected_transform: str
+    smart_review: SmartReviewSummary
+    simulation: SimulationBuildResult
+    optimization: RedesignOptimizationResult
+
+
+_TRADEMARK_RE = re.compile(r"[®™℠]+")
+_WS_RE = re.compile(r"\s+")
+
+
+def _normalize_format_variant(text: str) -> str:
+    """Reconcile trivial case, whitespace, hyphen-spacing, and trademark-symbol formatting."""
+    cleaned = unicodedata.normalize("NFKC", text)
+    cleaned = _TRADEMARK_RE.sub("", cleaned)
+    cleaned = re.sub(r"\s*[-–—]\s*", "-", cleaned)
+    cleaned = _WS_RE.sub(" ", cleaned).strip().casefold()
+    return cleaned
+
+
+def _script_family(text: str) -> str:
+    has_latin = any("LATIN" in unicodedata.name(ch, "") for ch in text if ch.isalpha())
+    has_other = any(ch.isalpha() and "LATIN" not in unicodedata.name(ch, "") for ch in text)
+    if has_latin and has_other:
+        return "mixed"
+    if has_other:
+        return "non_latin"
+    if has_latin:
+        return "latin"
+    return "numeric_or_symbol"
+
+
+def _as_dict(obj: Any) -> dict[str, Any]:
+    if obj is None:
+        return {}
+    if isinstance(obj, dict):
+        return obj
+    if hasattr(obj, "model_dump"):
+        return obj.model_dump(mode="json")  # type: ignore[no-any-return]
+    if hasattr(obj, "__dict__"):
+        return {k: v for k, v in obj.__dict__.items() if not k.startswith("_")}
+    return {}
+
+
+def select_auto_audit_plan(
+    geometry: StripGeometry,
+    *,
+    plan_id: str | None = None,
+    joint_scenarios: Sequence[JointScenario] | None = None,
+    sampling_seed: int = 42,
+    sampling_size: int = 60,
+    solver_time_limit_s: float = 12.0,
+) -> AuditPlan:
+    """Select fast, deterministic workload routing by strip size (Technical Report p. 29).
+
+    - ``<= 10`` cells (e.g. 5-pocket irregular or 2x5): ``ExecutionMode.EXHAUSTIVE``.
+    - ``> 10`` cells with declared ``grid_shape``: ``ExecutionMode.RECTANGULAR``.
+    - ``> 10`` cells without ``grid_shape`` (Voronoi/irregular): deterministic ``ExecutionMode.SAMPLED``.
+    """
+    n_cells = len(geometry.cells)
+    pid = plan_id or f"plan-auto-{geometry.geometry_id}"
+    scenarios = (
+        list(joint_scenarios)
+        if joint_scenarios
+        else [JointScenario(scenario_id="nominal", is_nominal=True)]
+    )
+
+    if n_cells <= 10:
+        pops = [PopulationProfile.ALL_CONNECTED, PopulationProfile.CONNECTED_STOCK]
+        if geometry.grid_shape is not None:
+            pops.append(PopulationProfile.RECTANGULAR)
+        return AuditPlan(
+            plan_id=pid,
+            populations=pops,
+            execution_mode=ExecutionMode.EXHAUSTIVE,
+            joint_scenarios=scenarios,
+            limits=WorkloadLimits(
+                max_cells_exhaustive=max(10, n_cells),
+                max_events_interactive=5000,
+                solver_time_limit_s=solver_time_limit_s,
+            ),
+        )
+
+    if geometry.grid_shape is not None:
+        return AuditPlan(
+            plan_id=pid,
+            populations=[PopulationProfile.RECTANGULAR],
+            execution_mode=ExecutionMode.RECTANGULAR,
+            joint_scenarios=scenarios,
+            limits=WorkloadLimits(
+                max_cells_exhaustive=10,
+                max_events_interactive=500,
+                solver_time_limit_s=solver_time_limit_s,
+            ),
+        )
+
+    return AuditPlan(
+        plan_id=pid,
+        populations=[PopulationProfile.ALL_CONNECTED, PopulationProfile.CONNECTED_STOCK],
+        execution_mode=ExecutionMode.SAMPLED,
+        sampling_seed=sampling_seed,
+        sampling_size=max(10, min(sampling_size, 100)),
+        joint_scenarios=scenarios,
+        limits=WorkloadLimits(
+            max_cells_exhaustive=10,
+            max_events_interactive=1500,
+            solver_time_limit_s=solver_time_limit_s,
+        ),
+    )
+
+
+def build_smart_review_summary(
+    ext: ExtractResponse | dict[str, Any] | None,
+    pockets: Sequence[Any],
+    foil_quad: Any,
+    *,
+    ocr_evidence: Sequence[Any] | None = None,
+    ruler_result: Any = None,
+    orientation_ranking: Any = None,
+    assumptions: HypotheticalRedesignAssumptions | dict[str, Any] | None = None,
+) -> SmartReviewSummary:
+    """Group OCR, geometry, ruler, and simulation review signals into concise decisions."""
+    ext_obj: ExtractResponse | None = None
+    strip_id: str | None = None
+    if isinstance(ext, ExtractResponse):
+        ext_obj = ext
+        strip_id = ext.revision.design_id
+    elif isinstance(ext, dict) and "instances" in ext and "revision" in ext:
+        ext_obj = ExtractResponse.model_validate(ext)
+        strip_id = ext_obj.revision.design_id
+    elif isinstance(ext, dict):
+        strip_id = ext.get("strip_id")
+
+    instances = list(ext_obj.instances) if ext_obj is not None else []
+    ev_by_id: dict[str, dict[str, Any]] = {}
+    for ev_item in ocr_evidence or ():
+        d = _as_dict(ev_item)
+        if d.get("instance_id"):
+            ev_by_id[str(d["instance_id"])] = d
+
+    groups: list[SmartReviewGroup] = []
+    consistent_counts: dict[str, int] = {ft.value: 0 for ft in FieldType}
+    visible_by_field: dict[FieldType, list[Instance]] = {ft: [] for ft in FieldType}
+    ambiguous_items: list[dict[str, Any]] = []
+    truncated_items: list[dict[str, Any]] = []
+
+    for inst in instances:
+        if inst.review_state == ReviewState.REJECTED:
+            continue
+        ev_d = ev_by_id.get(inst.instance_id, {})
+        raw_txt = (inst.raw or "").strip()
+        is_stub = bool(ev_d.get("is_incomplete_fragment")) or (
+            bool(raw_txt) and is_incomplete_fragment_text(raw_txt)
+        )
+
+        if (
+            inst.observation_state == ObservationState.UNREADABLE
+            or ev_d.get("display_is_placeholder")
+            or ev_d.get("uncertainty_status") in ("unreadable", "ambiguous", "partial_obscured")
+        ):
+            ambiguous_items.append(
+                {
+                    "instance_id": inst.instance_id,
+                    "field_type": inst.type.value,
+                    "raw": inst.raw,
+                    "display_candidate": ev_d.get("display_candidate"),
+                    "visible_prefix": ev_d.get("visible_prefix"),
+                    "visible_suffix": ev_d.get("visible_suffix"),
+                    "reason": ev_d.get("uncertainty_reason") or inst.issue or "Unreadable text",
+                }
+            )
+            continue
+
+        if inst.observation_state == ObservationState.PARTIAL or is_stub:
+            truncated_items.append(
+                {
+                    "instance_id": inst.instance_id,
+                    "field_type": inst.type.value,
+                    "raw": inst.raw,
+                    "reason": inst.issue or "Truncated or incomplete fragment (zero full credit)",
+                }
+            )
+            continue
+
+        if inst.observation_state == ObservationState.VISIBLE and raw_txt:
+            visible_by_field[inst.type].append(inst)
+            consistent_counts[inst.type.value] += 1
+
+    # 1. Consistent fields group
+    consistent_items: list[dict[str, Any]] = []
+    for ft in FieldType:
+        vis = visible_by_field[ft]
+        if not vis:
+            continue
+        norm_buckets: dict[str, list[str]] = defaultdict(list)
+        for v in vis:
+            norm_buckets[_normalize_format_variant(v.raw or "")].append(v.raw or "")
+        canonical = max(norm_buckets.values(), key=len)[0]
+        consistent_items.append(
+            {
+                "field_type": ft.value,
+                "visible_occurrences": len(vis),
+                "representative_value": canonical,
+                "distinct_normalized_variants": len(norm_buckets),
+            }
+        )
+    if consistent_items:
+        groups.append(
+            SmartReviewGroup(
+                group_id="consistent-fields",
+                category="consistent_fields",
+                title="Consistent detected packaging fields",
+                severity="info",
+                requires_action=False,
+                item_count=sum(it["visible_occurrences"] for it in consistent_items),
+                items=consistent_items,
+                recommended_action="Spot-check representative text values; repeated matching copies are grouped.",
+            )
+        )
+
+    unresolved_fields = [ft.value for ft in FieldType if consistent_counts[ft.value] == 0]
+
+    # 2. Ambiguous / unreadable characters group
+    if ambiguous_items or unresolved_fields:
+        for uf in unresolved_fields:
+            if not any(it["field_type"] == uf for it in ambiguous_items):
+                ambiguous_items.append(
+                    {
+                        "instance_id": None,
+                        "field_type": uf,
+                        "raw": None,
+                        "display_candidate": None,
+                        "reason": f"No clean VISIBLE {uf} occurrence detected on strip.",
+                    }
+                )
+        groups.append(
+            SmartReviewGroup(
+                group_id="ambiguous-characters",
+                category="ambiguous_characters",
+                title="Unreadable or ambiguous characters requiring physical check",
+                severity="action_required",
+                requires_action=True,
+                item_count=len(ambiguous_items),
+                items=ambiguous_items,
+                recommended_action=(
+                    "Read obscured characters physically on the blister strip (never accept guesses). "
+                    "Provisional simulations use an explicit [SYNTHETIC_PLACEHOLDER] only."
+                ),
+            )
+        )
+
+    # 3. Truncated fragments group
+    if truncated_items:
+        sole_truncated = any(it["field_type"] in unresolved_fields for it in truncated_items)
+        groups.append(
+            SmartReviewGroup(
+                group_id="truncated-fragments",
+                category="truncated_fragments",
+                title="Edge-cut or incomplete text fragments",
+                severity="action_required" if sole_truncated else "warning",
+                requires_action=sole_truncated,
+                item_count=len(truncated_items),
+                items=truncated_items,
+                recommended_action=(
+                    "Truncated fragments automatically receive zero complete-field credit; "
+                    "confirm they stay PARTIAL/REJECTED."
+                ),
+            )
+        )
+
+    # 4. Possible multilingual / brand-vs-generic NAME aliases
+    name_vis = visible_by_field[FieldType.NAME]
+    name_variants: dict[str, list[str]] = defaultdict(list)
+    for v in name_vis:
+        name_variants[_normalize_format_variant(v.raw or "")].append(v.raw or "")
+    if len(name_variants) > 1:
+        alias_items = [
+            {
+                "normalized": norm_k,
+                "examples": sorted(set(vals)),
+                "count": len(vals),
+                "script": _script_family(vals[0]),
+            }
+            for norm_k, vals in sorted(name_variants.items(), key=lambda kv: -len(kv[1]))
+        ]
+        groups.append(
+            SmartReviewGroup(
+                group_id="possible-aliases",
+                category="possible_aliases",
+                title="Multiple NAME scripts or brand/generic variants",
+                severity="action_required",
+                requires_action=True,
+                item_count=len(alias_items),
+                items=alias_items,
+                recommended_action=(
+                    "Confirm whether these NAME variants denote the same product identity "
+                    "(assign a shared approved_value_ref) or flag conflicting labels."
+                ),
+            )
+        )
+
+    # 5. Geometry & orientation uncertainties
+    geom_items: list[dict[str, Any]] = []
+    fq = _as_dict(foil_quad)
+    if fq:
+        if not fq.get("found", True):
+            geom_items.append({"kind": "foil_quad", "reason": "Automatic foil boundary not found."})
+        if fq.get("touches_image_border") or fq.get("cropped_review_required"):
+            geom_items.append(
+                {
+                    "kind": "foil_border_contact",
+                    "edges": fq.get("border_contact_edges", []),
+                    "reason": "Strip touches image border; verify no clipped edge or missing pocket.",
+                }
+            )
+    for p_raw in pockets:
+        pd = _as_dict(p_raw)
+        if (
+            pd.get("ambiguous")
+            or pd.get("size_discrepancy_flagged")
+            or (pd.get("confidence") is not None and float(pd["confidence"]) < 0.6)
+            or (
+                pd.get("contour_confidence") is not None
+                and float(pd["contour_confidence"]) < 0.65
+                and pd.get("contour_refinement_method", "raw") != "raw"
+            )
+            or (
+                pd.get("contour_disagreement_iou") is not None
+                and float(pd["contour_disagreement_iou"]) < 0.70
+            )
+        ):
+            geom_items.append(
+                {
+                    "kind": "pocket_proposal",
+                    "pocket_id": pd.get("pocket_id"),
+                    "confidence": pd.get("confidence"),
+                    "contour_confidence": pd.get("contour_confidence"),
+                    "contour_disagreement_iou": pd.get("contour_disagreement_iou"),
+                    "ambiguous": bool(pd.get("ambiguous")),
+                    "size_discrepancy_flagged": bool(pd.get("size_discrepancy_flagged")),
+                    "reason": (
+                        "Pocket contour has low confidence, glare clipping disagreement, "
+                        "or >35% size discrepancy."
+                    ),
+                }
+            )
+    orr = _as_dict(orientation_ranking)
+    if orr and (orr.get("ambiguous") or orr.get("requires_user_choice")):
+        geom_items.append(
+            {
+                "kind": "orientation_correspondence",
+                "recommended_transform": orr.get("recommended_transform")
+                or orr.get("top_transform"),
+                "equivalent_transforms": orr.get("equivalent_transforms", []),
+                "reason": orr.get("symmetry_explanation")
+                or "Front-to-foil D4 orientation requires visual mirror/rotation confirmation.",
+            }
+        )
+    if geom_items:
+        groups.append(
+            SmartReviewGroup(
+                group_id="geometry-uncertainties",
+                category="geometry_uncertainties",
+                title="Strip boundary, pocket contour, or front-to-foil orientation checks",
+                severity="action_required",
+                requires_action=True,
+                item_count=len(geom_items),
+                items=geom_items,
+                recommended_action=(
+                    "Verify the 4 foil corners, flagged pocket contours, and front-to-back D4 orientation."
+                ),
+            )
+        )
+
+    # 6. Ruler / physical scale uncertainties
+    rr = _as_dict(ruler_result)
+    ruler_items: list[dict[str, Any]] = []
+    if rr:
+        status = rr.get("status", "unknown")
+        if status != "calibrated_single_axis" or rr.get("requires_human_confirmation", True):
+            ruler_items.append(
+                {
+                    "status": status,
+                    "strip_width_mm": rr.get("strip_width_mm"),
+                    "strip_height_mm": rr.get("strip_height_mm"),
+                    "uncertainty_mm": rr.get("uncertainty_mm"),
+                    "reason": (
+                        "Single-axis ruler measurement provides provisional scale only "
+                        "(perpendicular axis is aspect-inferred; not a full metric planar homography)."
+                        if status == "calibrated_single_axis"
+                        else f"Ruler calibration status={status!r}; confirm physical strip size in mm."
+                    ),
+                }
+            )
+    if ruler_items:
+        groups.append(
+            SmartReviewGroup(
+                group_id="ruler-uncertainties",
+                category="ruler_uncertainties",
+                title="Provisional physical scale / ruler calibration check",
+                severity="warning",
+                requires_action=bool(
+                    rr and rr.get("status") not in ("calibrated_single_axis", None)
+                ),
+                item_count=len(ruler_items),
+                items=ruler_items,
+                recommended_action=(
+                    "Confirm strip width and height in mm (or supply two-point/known-dimension calibration)."
+                ),
+            )
+        )
+
+    # 7. Hypothetical simulation assumptions
+    if assumptions is not None:
+        ad = _as_dict(assumptions)
+        groups.append(
+            SmartReviewGroup(
+                group_id="simulation-assumptions",
+                category="simulation_assumptions",
+                title="Hypothetical DESIGN_SIMULATION assumptions",
+                severity="info",
+                requires_action=not bool(ad.get("assumptions_accepted_by_reviewer", False)),
+                item_count=1,
+                items=[
+                    {
+                        "strip_width_mm": ad.get("strip_width_mm"),
+                        "strip_height_mm": ad.get("strip_height_mm"),
+                        "allow_printing_over_cavities": ad.get(
+                            "allow_printing_over_cavities", True
+                        ),
+                        "placement_granularity": ad.get(
+                            "placement_granularity", "independent_fields"
+                        ),
+                        "synthetic_placeholders": ad.get("synthetic_placeholders", {}),
+                    }
+                ],
+                recommended_action=(
+                    "Confirm assumed mm dimensions, print template sizes, and any synthetic placeholders "
+                    "before treating simulation results as confirmed."
+                ),
+            )
+        )
+
+    req_actions = sum(1 for g in groups if g.requires_action)
+    warn_cnt = sum(1 for g in groups if g.severity in ("warning", "action_required"))
+    bullets = [f"[{g.severity.upper()}] {g.title} ({g.item_count} item(s))" for g in groups]
+
+    return SmartReviewSummary(
+        strip_id=strip_id,
+        evidence_level=EvidenceLevel.PHOTO_AUDIT,
+        groups=groups,
+        required_actions_count=req_actions,
+        warnings_count=warn_cnt,
+        consistent_field_counts=consistent_counts,
+        unresolved_fields=unresolved_fields,
+        summary_bullets=bullets,
+    )
+
+
+def _map_polygon_foil_image_to_rectified(
+    poly: Polygon2D,
+    h_mat: np.ndarray,
+    rect_w: float,
+    rect_h: float,
+) -> Polygon2D:
+    """Map one Polygon2D from foil_image pixel space to foil_rectified pixel space via H_foil."""
+    pts_arr = np.array([[[p.x, p.y]] for p in poly.points], dtype=np.float64)
+    mapped = cv2.perspectiveTransform(pts_arr, h_mat)
+    out_pts: list[Point2D] = []
+    for pt in mapped:
+        x = float(max(0.0, min(rect_w, pt[0][0])))
+        y = float(max(0.0, min(rect_h, pt[0][1])))
+        out_pts.append(Point2D(x=x, y=y))
+    return Polygon2D(points=out_pts)
+
+
+def derive_cell_proportional_templates(
+    cells: Sequence[CellGeometry],
+    strip_width_mm: float,
+    strip_height_mm: float,
+    outline_width: float,
+    outline_height: float,
+    *,
+    printable_margin_mm: float = 1.0,
+) -> list[FieldTemplateAssumptions]:
+    """Derive non-shrinking cell-proportional default templates for real-photo strips."""
+    sx = strip_width_mm / max(1e-6, outline_width)
+    sy = strip_height_mm / max(1e-6, outline_height)
+    cell_ws = sorted(
+        (max(p.x for p in c.polygon.points) - min(p.x for p in c.polygon.points)) * sx
+        for c in cells
+    )
+    cell_hs = sorted(
+        (max(p.y for p in c.polygon.points) - min(p.y for p in c.polygon.points)) * sy
+        for c in cells
+    )
+    med_w = cell_ws[len(cell_ws) // 2]
+    med_h = cell_hs[len(cell_hs) // 2]
+    tpl_w = round(max(4.0, min(14.0, med_w - 2.0 * printable_margin_mm - 1.0)), 2)
+    tpl_h = round(max(1.8, min(3.5, (med_h - 2.0 * printable_margin_mm - 1.5) / 3.0)), 2)
+    return [
+        FieldTemplateAssumptions(
+            field=FieldType.NAME,
+            width_mm=tpl_w,
+            height_mm=tpl_h,
+            layer=LayerType.REGISTERED_ARTWORK,
+        ),
+        FieldTemplateAssumptions(
+            field=FieldType.STRENGTH,
+            width_mm=round(max(3.5, tpl_w * 0.85), 2),
+            height_mm=tpl_h,
+            layer=LayerType.REGISTERED_ARTWORK,
+        ),
+        FieldTemplateAssumptions(
+            field=FieldType.BATCH,
+            width_mm=tpl_w,
+            height_mm=tpl_h,
+            layer=LayerType.VARIABLE_CODER,
+        ),
+        FieldTemplateAssumptions(
+            field=FieldType.EXPIRY,
+            width_mm=tpl_w,
+            height_mm=tpl_h,
+            layer=LayerType.VARIABLE_CODER,
+        ),
+    ]
+
+
+def build_provisional_real_photo_simulation(
+    *,
+    strip_id: str,
+    ext: ExtractResponse | dict[str, Any],
+    strip_width_mm: float,
+    strip_height_mm: float,
+    cells: Sequence[CellGeometry | dict[str, Any]],
+    seams: Sequence[SeamPolyline | dict[str, Any]],
+    outline: Polygon2D | dict[str, Any],
+    measurement_source: str = "aspect_ratio_provisional_inferred",
+    parallel_axis: Literal["width", "height"] | None = None,
+    selected_transform: str = "0deg",
+    pockets: Sequence[Any] = (),
+    foil_corners_px: Sequence[Sequence[float]] | None = None,
+    ocr_evidence: Sequence[Any] = (),
+    placement_granularity: PlacementGranularity = "independent_fields",
+    allow_printing_over_cavities: bool = True,
+    allow_relocation_of_existing: bool = True,
+    field_templates: Sequence[FieldTemplateAssumptions] | None = None,
+    pocket_margin_mm: float = 0.5,
+    printable_margin_mm: float = 1.0,
+    clearance_um: int = 0,
+    seam_loss_band_mm: float = 0.0,
+    sampling_seed: int = 42,
+    sampling_size: int = 60,
+    solver_time_limit_s: float = 12.0,
+) -> SimulationBuildResult:
+    """Build an explicitly labeled PROVISIONAL_HYPOTHETICAL_SIMULATION from a real-photo extract.
+
+    NEVER fabricates human confirmation (``human_confirmed=False``) and NEVER mutates ``ext``.
+    Uses the actual strip physical dimensions and actual detected pocket partition (5-pocket,
+    15-pocket, etc.), reconciles formatting-only variants while flagging aliases, and injects
+    explicitly labeled ``[SYNTHETIC_PLACEHOLDER:<FIELD>-SIM]`` ONLY inside the hypothetical
+    ``DESIGN_SIMULATION`` snapshot for unresolved required fields.
+    """
+    ext_obj = ext if isinstance(ext, ExtractResponse) else ExtractResponse.model_validate(ext)
+    outline_poly = outline if isinstance(outline, Polygon2D) else Polygon2D.model_validate(outline)
+    cell_objs = [
+        c if isinstance(c, CellGeometry) else CellGeometry.model_validate(c) for c in cells
+    ]
+    seam_objs = [
+        s if isinstance(s, SeamPolyline) else SeamPolyline.model_validate(s) for s in seams
+    ]
+    if not cell_objs:
+        raise ValueError("build_provisional_real_photo_simulation requires at least 1 cell")
+
+    oxs = [p.x for p in outline_poly.points]
+    oys = [p.y for p in outline_poly.points]
+    rect_w = max(oxs) - min(oxs)
+    rect_h = max(oys) - min(oys)
+    if rect_w <= 0.0 or rect_h <= 0.0:
+        raise ValueError("Outline polygon must have positive width and height")
+
+    # Optional foil_image -> foil_rectified homography when foil_corners_px is provided
+    h_foil: np.ndarray | None = None
+    if foil_corners_px is not None:
+        if len(foil_corners_px) != 4:
+            raise ValueError(f"Expected 4 foil_corners_px, got {len(foil_corners_px)}")
+        src_pts = np.array(
+            [[float(pt[0]), float(pt[1])] for pt in foil_corners_px], dtype=np.float64
+        )
+        dst_pts = np.array(
+            [
+                [min(oxs), min(oys)],
+                [max(oxs), min(oys)],
+                [max(oxs), max(oys)],
+                [min(oxs), max(oys)],
+            ],
+            dtype=np.float64,
+        )
+        h_foil, _ = cv2.findHomography(src_pts, dst_pts)
+
+    # Reconcile formatting-only variants per field while keeping multilingual/brand aliases flagged
+    visible_raws: dict[FieldType, list[str]] = defaultdict(list)
+    for inst in ext_obj.instances:
+        if (
+            inst.review_state != ReviewState.REJECTED
+            and inst.observation_state == ObservationState.VISIBLE
+            and inst.raw
+            and inst.raw.strip()
+            and not is_incomplete_fragment_text(inst.raw.strip())
+        ):
+            visible_raws[inst.type].append(inst.raw.strip())
+
+    canonical_by_field: dict[FieldType, str] = {}
+    alias_review_flags: dict[str, list[str]] = {}
+    for ft, raws in visible_raws.items():
+        buckets: dict[str, list[str]] = defaultdict(list)
+        for r in raws:
+            buckets[_normalize_format_variant(r)].append(r)
+        best_bucket = max(buckets.values(), key=len)
+        canonical_by_field[ft] = best_bucket[0]
+        if len(buckets) > 1:
+            alias_review_flags[ft.value] = sorted({vals[0] for vals in buckets.values()})
+
+    # Build synthetic placeholder map ONLY for unresolved required fields (never mutating ext_obj!)
+    placeholders: dict[str, str] = {}
+    for ft in FieldType:
+        if ft not in canonical_by_field:
+            placeholders[ft.value] = f"[SYNTHETIC_PLACEHOLDER:{ft.value}-SIM]"
+
+    # Prepare rectified non-mutating copies of instances for the provisional PHOTO_AUDIT bridge
+    provisional_instances: list[Instance] = []
+    for inst in ext_obj.instances:
+        if inst.review_state == ReviewState.REJECTED:
+            continue
+        mapped_poly = (
+            _map_polygon_foil_image_to_rectified(inst.polygon, h_foil, rect_w, rect_h)
+            if h_foil is not None
+            else inst.polygon
+        )
+        # Skip degenerate mapped polygons (e.g. cut-edge box lying wholly outside foil quad)
+        mp_sh = _poly_to_shapely(mapped_poly)
+        if not mp_sh.is_valid or mp_sh.area < 1.0:
+            continue
+
+        raw_clean = (inst.raw or "").strip()
+        is_stub = bool(raw_clean) and is_incomplete_fragment_text(raw_clean)
+        if inst.observation_state == ObservationState.VISIBLE and raw_clean and not is_stub:
+            provisional_instances.append(
+                inst.model_copy(
+                    update={
+                        "polygon": mapped_poly,
+                        "approved_value_ref": canonical_by_field[inst.type],
+                        "review_state": ReviewState.CONFIRMED,
+                    }
+                )
+            )
+        elif inst.type in placeholders and not any(
+            pi.type == inst.type for pi in provisional_instances
+        ):
+            # Keep original unreadable/partial instance so build_design_simulation_snapshot
+            # substitutes the labeled [SYNTHETIC_PLACEHOLDER:<FIELD>-SIM] at its physical spot
+            provisional_instances.append(
+                inst.model_copy(
+                    update={
+                        "polygon": mapped_poly,
+                        "review_state": ReviewState.CONFIRMED,
+                    }
+                )
+            )
+
+    neighbors = [(s.cell_a, s.cell_b) for s in seam_objs]
+    px_geom = StripGeometry(
+        geometry_id=f"provisional-px-{strip_id}",
+        unit="px",
+        oriented_outline=outline_poly,
+        cells=cell_objs,
+        neighbor_pairs=neighbors,
+        seam_polylines=seam_objs,
+        path_policy="unrestricted_shared_edge",
+    )
+    provisional_rev = ext_obj.revision.model_copy(
+        update={
+            "revision_id": f"{ext_obj.revision.revision_id}-provisional",
+            "width": rect_w,
+            "height": rect_h,
+            "unit": "px",
+            "evidence_level": EvidenceLevel.PHOTO_AUDIT,
+            "reviewer": "provisional_auto_unconfirmed",
+        }
+    )
+    eng_val = validate_design(
+        ValidateRequest(
+            revision=provisional_rev,
+            geometry=px_geom,
+            instances=provisional_instances,
+        )
+    )
+    handoff = ConfirmedDesignHandoff(
+        strip_id=strip_id,
+        child_revision=provisional_rev,
+        geometry=px_geom,
+        instances=provisional_instances,
+        vision_validation=VisionValidationReport(valid=True, scale_calibrated=False),
+        engine_validation=eng_val,
+        foil_corners_digest="0" * 64,
+        selected_transform=selected_transform
+        if selected_transform
+        in ("0deg", "90deg", "180deg", "270deg", "h_flip", "v_flip", "h_flip_90deg", "v_flip_90deg")
+        else "0deg",  # type: ignore[arg-type]
+    )
+
+    # Derive sensible provisional template sizes from actual median cell dimensions if not given
+    if field_templates is None:
+        resolved_templates = derive_cell_proportional_templates(
+            cell_objs,
+            strip_width_mm,
+            strip_height_mm,
+            rect_w,
+            rect_h,
+            printable_margin_mm=printable_margin_mm,
+        )
+    else:
+        resolved_templates = list(field_templates)
+
+    mva = _default_measured_vs_assumed()
+    if measurement_source == "ruler_direct_parallel":
+        if parallel_axis == "height":
+            mva["strip_width_mm"] = "assumed"
+            mva["strip_height_mm"] = "measured"
+        else:
+            mva["strip_width_mm"] = "measured"
+            mva["strip_height_mm"] = "assumed"
+    assumptions = HypotheticalRedesignAssumptions(
+        source_strip_id=strip_id,
+        source_photo_revision_id=provisional_rev.revision_id,
+        source_photo_revision_digest=provisional_rev.revision_digest,
+        assumptions_accepted_by_reviewer=True,
+        reviewer="provisional_auto_unconfirmed",
+        measured_vs_assumed=mva,
+        strip_width_mm=strip_width_mm,
+        strip_height_mm=strip_height_mm,
+        pocket_margin_mm=pocket_margin_mm,
+        printable_margin_mm=printable_margin_mm,
+        field_templates=resolved_templates,
+        placement_granularity=placement_granularity,
+        allow_printing_over_cavities=allow_printing_over_cavities,
+        allow_relocation_of_existing=allow_relocation_of_existing,
+        clearance_um=clearance_um,
+        seam_loss_band_mm=seam_loss_band_mm,
+        synthetic_placeholders=placeholders,
+    )
+
+    sim = build_design_simulation_snapshot(handoff, assumptions)
+    auto_plan = select_auto_audit_plan(
+        sim.snapshot.geometry,
+        plan_id=f"plan-provisional-{strip_id}",
+        joint_scenarios=sim.plan.joint_scenarios,
+        sampling_seed=sampling_seed,
+        sampling_size=sampling_size,
+        solver_time_limit_s=solver_time_limit_s,
+    )
+
+    updated_summary = {
+        **sim.assumptions_summary,
+        "provisional_status": "PROVISIONAL_HYPOTHETICAL_SIMULATION",
+        "human_confirmed": False,
+        "measurement_source": measurement_source,
+        "selected_transform": selected_transform,
+        "pocket_count": len(pockets) if pockets else len(cell_objs),
+        "alias_review_flags": alias_review_flags,
+        "ocr_evidence_count": len(ocr_evidence),
+    }
+    return sim.model_copy(update={"plan": auto_plan, "assumptions_summary": updated_summary})
+
+
+def run_provisional_real_photo_redesign(
+    sim: SimulationBuildResult,
+    *,
+    mode: RedesignMode = "additional_budget",
+    extra_copies: int = 1,
+    extra_area_mm2: float | None = None,
+    target_joint_fraction: float | None = None,
+    allow_relocation: bool = True,
+    protect_floors: bool = True,
+    fixed_sites_only: bool = False,
+) -> RedesignOptimizationResult:
+    """Run real CP-SAT optimization + independent verification on a provisional simulation."""
+    return run_redesign_optimization(
+        sim,
+        mode=mode,
+        extra_copies=extra_copies,
+        extra_area_mm2=extra_area_mm2,
+        target_joint_fraction=target_joint_fraction,
+        allow_relocation=allow_relocation,
+        protect_floors=protect_floors,
+        fixed_sites_only=fixed_sites_only,
     )

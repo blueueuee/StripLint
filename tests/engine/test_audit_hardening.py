@@ -161,7 +161,9 @@ class TestBlocker1And2GatesDigestAndNoFabrication:
 
 
 class TestBlocker3And4RelocationCollisionsAndBudgetMath:
-    def test_b3_relocation_false_pins_without_cell_hint_and_handles_multi_template_anchors(self) -> None:
+    def test_b3_relocation_false_pins_without_cell_hint_and_handles_multi_template_anchors(
+        self,
+    ) -> None:
         cg = build_canonical_2x5_design("CG")
         assert cg.process_profile is not None
         # Remove cell_hint from all baseline instances AND add a second allowed template on same layer
@@ -182,7 +184,9 @@ class TestBlocker3And4RelocationCollisionsAndBudgetMath:
             update={
                 "text_templates": [*cg.process_profile.text_templates, alt_tpl],
                 "anchors": multi_anchors,
-                "repetition_bounds": [RepetitionBounds(field=f, min_copies=1, max_copies=3) for f in FieldType],
+                "repetition_bounds": [
+                    RepetitionBounds(field=f, min_copies=1, max_copies=3) for f in FieldType
+                ],
                 "area_limits_mm2": {LayerType.REGISTERED_ARTWORK.value: 240.0 * 3},
             }
         )
@@ -266,11 +270,15 @@ class TestBlocker3And4RelocationCollisionsAndBudgetMath:
         assert opt.solver_status == SolverProofStatus.OPTIMAL
         assert opt.independent_check_passed is True
         movable_cells = {
-            i.cell_hint for i in opt.selected_instances if i.permission != PlacementPermission.LOCKED and i.cell_hint
+            i.cell_hint
+            for i in opt.selected_instances
+            if i.permission != PlacementPermission.LOCKED and i.cell_hint
         }
         assert "J" not in movable_cells
 
-    def test_b4_static_artwork_slack_cannot_pay_coder_area_deficit_and_outgoing_not_conflated(self) -> None:
+    def test_b4_static_artwork_slack_cannot_pay_coder_area_deficit_and_outgoing_not_conflated(
+        self,
+    ) -> None:
         cg = build_canonical_2x5_design("CG")
         assert cg.process_profile is not None
         # Add huge unused static-artwork area allowance + separate coder allowance on a coder-only template
@@ -377,7 +385,13 @@ class TestBlocker3And4RelocationCollisionsAndBudgetMath:
         # 90% overall outgoing is ALREADY met by 2 blocks (247/274 = 90.15%) — must NOT force 9 singletons!
         plan = AuditPlan(plan_id="p-cross", target_outgoing_fraction=0.90)
         aud = run_audit(
-            AuditRequest(revision=cg.revision, geometry=geom, instances=insts, process_profile=prof, plan=plan)
+            AuditRequest(
+                revision=cg.revision,
+                geometry=geom,
+                instances=insts,
+                process_profile=prof,
+                plan=plan,
+            )
         )
         b_resp = run_budget(
             BudgetRequest(
@@ -400,7 +414,9 @@ class TestBlocker3And4RelocationCollisionsAndBudgetMath:
 
 
 class TestBlocker5VerifierStructuralChecks:
-    def test_b5_verifier_rejects_printable_mask_violation_and_baseline_floor_regression(self) -> None:
+    def test_b5_verifier_rejects_printable_mask_violation_and_baseline_floor_regression(
+        self,
+    ) -> None:
         cg = build_canonical_2x5_design("CG")
         ch = build_canonical_2x5_design("CH")
         assert cg.process_profile is not None and ch.process_profile is not None
@@ -438,7 +454,12 @@ class TestBlocker6CrashesAndDoSGuards:
         bad_plan = AuditPlan(plan_id="p-empty-u", joint_scenarios=[])
         with pytest.raises(ValueError, match="scenario"):
             run_audit(
-                AuditRequest(revision=cg.revision, geometry=cg.geometry, instances=cg.instances, plan=bad_plan)
+                AuditRequest(
+                    revision=cg.revision,
+                    geometry=cg.geometry,
+                    instances=cg.instances,
+                    plan=bad_plan,
+                )
             )
 
         # Negative / NaN weights -> ValueError
@@ -468,7 +489,9 @@ class TestBlocker6CrashesAndDoSGuards:
         # Blocked step-1 replay must return valid ReplayTraceResult (first_blocked_request_step=1), NOT crash!
         bad_trace = ReplayTraceSpec(
             trace_id="blocked-step1",
-            steps=[ReplayStepSpec(parent_component_cells=list("ABCDEFGHIJ"), outgoing_cells=["A", "G"])],
+            steps=[
+                ReplayStepSpec(parent_component_cells=list("ABCDEFGHIJ"), outgoing_cells=["A", "G"])
+            ],
         )
         rep = run_replay(
             ReplayRequest(
@@ -522,7 +545,9 @@ class TestMediumFindingsM1ToM5:
             assert opt.solver_status == SolverProofStatus.OPTIMAL
             assert opt.independent_check_passed is True
 
-    def test_m2_replay_respects_custom_seam_ids_exterior_policy_and_unknown_forced_cells(self) -> None:
+    def test_m2_replay_respects_custom_seam_ids_exterior_policy_and_unknown_forced_cells(
+        self,
+    ) -> None:
         # 1) Custom 2-token hyphenated seam_id "cut-1" keeps its loss band in replay!
         base = build_grid_geometry(1, 2)
         custom_seams = [
@@ -545,10 +570,38 @@ class TestMediumFindingsM1ToM5:
         )
         # Put EXPIRY in A at x=[15..19] -> fails under 2 mm seam loss band!
         insts = [
-            Instance(instance_id="n", type=FieldType.NAME, raw="D", approved_value_ref="D", polygon=_rect(2, 2, 10, 4), review_state=ReviewState.CONFIRMED),
-            Instance(instance_id="s", type=FieldType.STRENGTH, raw="1", approved_value_ref="1", polygon=_rect(2, 5, 10, 7), review_state=ReviewState.CONFIRMED),
-            Instance(instance_id="b", type=FieldType.BATCH, raw="B", approved_value_ref="B", polygon=_rect(2, 8, 10, 10), review_state=ReviewState.CONFIRMED),
-            Instance(instance_id="e", type=FieldType.EXPIRY, raw="E", approved_value_ref="E", polygon=_rect(15, 11, 19, 13), review_state=ReviewState.CONFIRMED),
+            Instance(
+                instance_id="n",
+                type=FieldType.NAME,
+                raw="D",
+                approved_value_ref="D",
+                polygon=_rect(2, 2, 10, 4),
+                review_state=ReviewState.CONFIRMED,
+            ),
+            Instance(
+                instance_id="s",
+                type=FieldType.STRENGTH,
+                raw="1",
+                approved_value_ref="1",
+                polygon=_rect(2, 5, 10, 7),
+                review_state=ReviewState.CONFIRMED,
+            ),
+            Instance(
+                instance_id="b",
+                type=FieldType.BATCH,
+                raw="B",
+                approved_value_ref="B",
+                polygon=_rect(2, 8, 10, 10),
+                review_state=ReviewState.CONFIRMED,
+            ),
+            Instance(
+                instance_id="e",
+                type=FieldType.EXPIRY,
+                raw="E",
+                approved_value_ref="E",
+                polygon=_rect(15, 11, 19, 13),
+                review_state=ReviewState.CONFIRMED,
+            ),
         ]
         tr = ReplayTraceSpec(
             trace_id="t-cut1",
@@ -571,19 +624,27 @@ class TestMediumFindingsM1ToM5:
         assert q.reachable is False
         assert q.first_blocked_step == 1
 
-    def test_m3_rectangular_mode_does_not_enumerate_connected_and_sampled_always_stratifies(self) -> None:
+    def test_m3_rectangular_mode_does_not_enumerate_connected_and_sampled_always_stratifies(
+        self,
+    ) -> None:
         cg = build_canonical_2x5_design("CG")
         rect_plan = AuditPlan(plan_id="p-rect", execution_mode=ExecutionMode.RECTANGULAR)
         res_rect = run_audit(
-            AuditRequest(revision=cg.revision, geometry=cg.geometry, instances=cg.instances, plan=rect_plan)
+            AuditRequest(
+                revision=cg.revision, geometry=cg.geometry, instances=cg.instances, plan=rect_plan
+            )
         )
         assert PopulationProfile.RECTANGULAR in res_rect.bundle.population_summary
         assert PopulationProfile.ALL_CONNECTED not in res_rect.bundle.population_summary
 
         # SAMPLED mode with sampling_size=None must STILL stratify and mark sampled=True
-        samp_plan = AuditPlan(plan_id="p-samp", execution_mode=ExecutionMode.SAMPLED, sampling_size=None)
+        samp_plan = AuditPlan(
+            plan_id="p-samp", execution_mode=ExecutionMode.SAMPLED, sampling_size=None
+        )
         res_samp = run_audit(
-            AuditRequest(revision=cg.revision, geometry=cg.geometry, instances=cg.instances, plan=samp_plan)
+            AuditRequest(
+                revision=cg.revision, geometry=cg.geometry, instances=cg.instances, plan=samp_plan
+            )
         )
         assert res_samp.bundle.population_summary[PopulationProfile.ALL_CONNECTED].sampled is True
 
@@ -613,3 +674,18 @@ class TestMediumFindingsM1ToM5:
         assert fo.state == FieldOutcomeState.MISSING
         assert fo.missing_reason != MissingReason.SEVERED
         assert fo.missing_reason == MissingReason.TRUNCATED_ON_SOURCE
+
+
+def test_compute_robustness_from_matrix_clamps_float_summation_drift() -> None:
+    """Floating-point Horvitz-Thompson weights summing to >1.0 in naive loop must not violate le=1.0."""
+    from backend.engine.audit import compute_robustness_from_matrix
+
+    # Deliberately pick repeating weights whose naive sequential addition drifts slightly above sum(weights)
+    weights = [0.1] * 7 + [0.2] * 3 + [0.3] * 11 + [1.0 / 3.0] * 17
+    outcomes = {"nominal": [1] * len(weights), "alt": [1] * len(weights)}
+    metrics = compute_robustness_from_matrix(outcomes, weights, nominal_id="nominal")
+    assert 0.0 <= metrics.mean <= 1.0
+    assert 0.0 <= metrics.worst <= 1.0
+    assert 0.0 <= metrics.stable <= 1.0
+    assert metrics.nominal is not None and 0.0 <= metrics.nominal <= 1.0
+    assert metrics.stable == 1.0

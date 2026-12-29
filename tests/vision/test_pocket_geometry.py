@@ -18,6 +18,7 @@ from backend.vision.pocket_geometry import (
     DIHEDRAL_TRANSFORMS,
     DihedralTransform,
     PocketProposal,
+    StripQuadProposal,
     adjust_seams_away_from_cavities,
     apply_dihedral_transform_point,
     build_clipped_voronoi_partition,
@@ -25,6 +26,7 @@ from backend.vision.pocket_geometry import (
     detect_strip_quad,
     dihedral_homography,
     project_pockets_to_foil,
+    rank_front_to_foil_orientations,
     validate_partition_topology,
     warp_front_to_foil_overlay,
 )
@@ -963,3 +965,103 @@ def test_cavity_aware_cut_validation_and_seam_adjustment() -> None:
     adj_inf = adjust_seams_away_from_cavities([c1, c2], [seam], [cav_giant], outline)
     assert adj_inf["feasible"] is False
     assert "seam-C01-C02" in adj_inf["infeasible_seams"]
+
+
+# ---------------------------------------------------------------------------
+# Stage 5B: Rim-supported contour refinement & D4 orientation ranking
+# ---------------------------------------------------------------------------
+def test_glare_protrusion_clipped_and_raw_contour_preserved() -> None:
+    # Build a synthetic 2x2 knurled silver strip with 4 circular white domes,
+    # where the top-left dome has an artificial bright outward glare wing.
+    img = _make_knurled_foil_strip(480, 600, (60, 60, 360, 480))
+    for cx, cy in ((160, 190), (320, 190), (160, 400), (320, 400)):
+        _draw_pocket_dome(img, cx, cy, 46, 46)
+
+    # Inject a bright glare wing extending left/up out of top-left pocket
+    wing = np.array([[120, 152], [86, 108], [152, 104], [160, 148]], dtype=np.int32)
+    cv2.fillPoly(img, [wing], (248, 248, 248))
+
+    quad = StripQuadProposal(
+        found=True,
+        corners_tl_tr_br_bl=[(60.0, 60.0), (420.0, 60.0), (420.0, 540.0), (60.0, 540.0)],
+        bbox_xywh=(60, 60, 360, 480),
+        mask=np.zeros((600, 480), dtype=np.uint8),
+    )
+    quad.mask[60:540, 60:420] = 255
+    res = detect_pocket_proposals(img, strip_quad=quad)
+    assert len(res.proposals) == 4
+
+    for p in res.proposals:
+        assert len(p.raw_contour_points_front_px) >= 3
+        assert len(p.raw_contour_points_norm) >= 3
+        assert 0.0 < p.contour_confidence <= 1.0
+        assert 0.0 <= p.contour_disagreement_iou <= 1.0
+
+    p_tl = min(res.proposals, key=lambda p: p.u_norm + p.v_norm)
+    assert p_tl.glare_protrusion_clipped is True
+    assert p_tl.contour_refinement_method == "rim_gradient_glare_clip"
+    assert p_tl.contour_disagreement_iou < 0.985
+
+
+def test_irregular_standalone_cavity_not_blindly_flattened() -> None:
+    # Single L-shaped/kidney cavity (n=1 < 3 siblings) must stay preserved without sibling clipping.
+    img = np.full((360, 360, 3), 24, dtype=np.uint8)
+    strip = np.full((280, 280, 3), 170, dtype=np.uint8)
+    strip[::5, ::5] = (110, 110, 110)
+    img[40:320, 40:320] = strip
+    kidney = np.array(
+        [[110, 130], [210, 120], [240, 165], [220, 230], [150, 235], [105, 195]],
+        dtype=np.int32,
+    )
+    cv2.polylines(img, [kidney], True, (95, 95, 95), 3)
+    cv2.fillPoly(img, [kidney], (242, 242, 240))
+
+    quad = StripQuadProposal(
+        found=True,
+        corners_tl_tr_br_bl=[(40.0, 40.0), (320.0, 40.0), (320.0, 320.0), (40.0, 320.0)],
+        bbox_xywh=(40, 40, 280, 280),
+        mask=np.zeros((360, 360), dtype=np.uint8),
+    )
+    quad.mask[40:320, 40:320] = 255
+    res = detect_pocket_proposals(img, strip_quad=quad)
+    assert len(res.proposals) == 1
+    p = res.proposals[0]
+    assert p.glare_protrusion_clipped is False
+    assert p.contour_disagreement_iou == pytest.approx(1.0, abs=1e-6)
+    assert p.contour_refinement_method == "raw_rim_verified"
+
+
+def test_rank_front_to_foil_orientations_aspect_and_symmetry_honesty() -> None:
+    # Portrait front (300x500) vs landscape foil (500x300) -> 90deg family MUST beat 0/180/h/v
+    front_p = np.full((600, 400, 3), 200, dtype=np.uint8)
+    foil_l = np.full((400, 600, 3), 210, dtype=np.uint8)
+    fq_p = [(50.0, 50.0), (350.0, 50.0), (350.0, 550.0), (50.0, 550.0)]
+    bq_l = [(50.0, 50.0), (550.0, 50.0), (550.0, 350.0), (50.0, 350.0)]
+    sym_pockets = [
+        PocketProposal(
+            pocket_id=f"P0{i}",
+            x_front_px=u * 300.0 + 50.0,
+            y_front_px=v * 500.0 + 50.0,
+            u_norm=u,
+            v_norm=v,
+            rx_norm=0.10,
+            ry_norm=0.08,
+            angle_deg=0.0,
+            confidence=0.9,
+            source="multi_cue_cv",
+        )
+        for i, (u, v) in enumerate(
+            [(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)], start=1
+        )
+    ]
+    ranking = rank_front_to_foil_orientations(front_p, fq_p, foil_l, bq_l, sym_pockets)
+    assert len(ranking.candidates) == 8
+    assert ranking.recommended_transform in ("90deg", "270deg", "h_flip_90deg", "v_flip_90deg")
+    # Score order strictly non-increasing
+    scores = [c.total_score for c in ranking.candidates]
+    assert scores == sorted(scores, reverse=True)
+    # Symmetric 2x2 pocket layout must disclose equivalence & ambiguity honestly
+    assert ranking.requires_user_choice is True
+    assert ranking.ambiguous is True
+    assert len(ranking.equivalent_transforms) >= 2
+    assert ranking.symmetry_explanation is not None

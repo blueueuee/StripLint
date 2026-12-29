@@ -62,13 +62,58 @@ def test_synthetic_ab_fixed_budget_and_cg_additional_budget_real_solver() -> Non
     assert res_cg["optimized_kpi"]["joint_successes"] == 114
     assert res_cg["added_area_mm2"] == pytest.approx(240.0, abs=1e-3)
 
-    # Fragment comparison on a newly recovered event
+    # Fragment comparison on a newly recovered event requires the matching opt_run_id
+    opt_run_id = r_cg.json()["opt_run_id"]
+    assert opt_run_id
     assert res_cg["newly_recovered_event_ids"]
     eid = res_cg["newly_recovered_event_ids"][0]
     cells = r_cg.json()["event_cells"][eid]
-    r_cmp = client.post("/api/compare-fragment/synth_cg", json={"outgoing_cells": cells})
+    r_cmp = client.post(
+        "/api/compare-fragment/synth_cg",
+        json={"opt_run_id": opt_run_id, "outgoing_cells": cells},
+    )
     assert r_cmp.status_code == 200
     assert r_cmp.json()["recovered_joint"] is True
+
+    # Missing, bogus, or cross-sample opt_run_id MUST be rejected (409) to prevent stale results
+    assert (
+        client.post("/api/compare-fragment/synth_cg", json={"outgoing_cells": cells}).status_code
+        == 409
+    )
+    assert (
+        client.post(
+            "/api/compare-fragment/synth_cg",
+            json={"opt_run_id": "run-nonexistent", "outgoing_cells": cells},
+        ).status_code
+        == 409
+    )
+    assert (
+        client.post(
+            "/api/compare-fragment/synth_ab",
+            json={"opt_run_id": opt_run_id, "outgoing_cells": cells},
+        ).status_code
+        == 409
+    )
+
+    # A subsequent failed optimization on synth_cg invalidates the prior run!
+    r_bad = client.post(
+        "/api/optimize/synth_cg",
+        json={"mode": "additional_budget", "extra_copies": -1},
+    )
+    assert r_bad.status_code == 422
+    # Next request on unknown sample or failing validation invalidates cached synth_cg runs too:
+    assert client.post(
+        "/api/optimize/synth_cg",
+        json={"mode": "min_budget_target", "target_joint_fraction": 0.999999, "extra_copies": 0},
+    ).status_code in (200, 422)
+    # Verify previous run_id is gone after new optimize call
+    assert (
+        client.post(
+            "/api/compare-fragment/synth_cg",
+            json={"opt_run_id": opt_run_id, "outgoing_cells": cells},
+        ).status_code
+        == 409
+    )
 
 
 def test_synthetic_cg_mode_c_min_budget_frontier() -> None:
@@ -146,7 +191,8 @@ def test_real_photo_detection_warp_ocr_preview_and_unconfirmed_audit_refusal() -
     assert r_adj.status_code == 200
     adj_data = r_adj.json()
     assert adj_data["seam_adjustment"]["feasible"] is True
-    assert adj_data["seam_adjustment"]["adjusted"] is True
+    # Track B's glare-protrusion clipping may already leave zero cavity-cut violations,
+    # so adjustment is only needed when the raw Voronoi partition had violations.
     assert adj_data["topology_validation"]["cavity_cut_violations"] == []
 
 
@@ -256,3 +302,136 @@ def test_real_photo_confirmed_audit_and_design_simulation_e2e_via_api() -> None:
     opt_res = r_opt.json()["result"]
     assert opt_res["evidence_level"] == "design_simulation"
     assert opt_res["independent_check_passed"] is True
+
+
+@pytest.mark.skipif(
+    not Path("tmp/real_samples/strip02_ruler.jpg").exists(),
+    reason="Local gitignored real sample photos absent",
+)
+def test_stage5b_ruler_endpoints_and_one_click_auto_analyze_real_strips() -> None:
+    # 1. Ruler endpoint + PNG overlay + 2-point fallback
+    r_ruler = client.get("/api/ruler/strip02")
+    assert r_ruler.status_code == 200
+    rd = r_ruler.json()
+    assert rd["status"] == "calibrated_single_axis"
+    assert rd["reliable"] is True
+    assert 40.0 < rd["strip_width_mm"] < 55.0
+    assert 70.0 < rd["strip_height_mm"] < 82.0
+
+    r_ov = client.get("/api/ruler/strip02/overlay")
+    assert r_ov.status_code == 200
+    assert r_ov.content.startswith(b"\x89PNG")
+
+    # 2. One-click auto-analyze for Azimax (strip02: 5 irregular pockets, BATCH placeholder preserved!)
+    r_az = client.post(
+        "/api/auto-analyze/strip02",
+        json={"mode": "additional_budget", "granularity": "independent_fields", "extra_copies": 1},
+    )
+    assert r_az.status_code == 200, r_az.text
+    az = r_az.json()
+    assert az["sample_id"] == "strip02"
+    assert az["pii_hold"] is False
+    assert az["measurement_source"] == "ruler_direct_parallel"
+    az_opt = az["optimization"]
+    assert az_opt["is_provisional_simulation"] is True
+    assert az_opt["opt_run_id"]
+    az_geom = az_opt["result"]["baseline_snapshot"]["geometry"]
+    assert len(az_geom["cells"]) == 5
+    # Cavity keep-out polygons MUST be populated on real cells so allow_printing_over_cavities works!
+    assert sum(1 for c in az_geom["cells"] if c.get("pocket_keep_out") is not None) == 5
+    assert az_opt["result"]["independent_check_passed"] is True
+    assert az_opt["result"]["solver_status"] in ("OPTIMAL", "FEASIBLE")
+    assert any(
+        "SYNTHETIC_PLACEHOLDER" in (inst["raw"] or "")
+        for inst in az_opt["result"]["baseline_snapshot"]["instances"]
+        if inst["type"] == "BATCH"
+    )
+    # Fixed-sites-only MUST NOT spuriously return INFEASIBLE on real photos!
+    r_az_fix = client.post(
+        "/api/auto-analyze/strip02",
+        json={
+            "mode": "additional_budget",
+            "granularity": "independent_fields",
+            "extra_copies": 1,
+            "fixed_sites_only": True,
+        },
+    )
+    assert r_az_fix.status_code == 200, r_az_fix.text
+    assert r_az_fix.json()["optimization"]["result"]["solver_status"] == "OPTIMAL"
+
+    # allow_printing_over_cavities=False MUST actually restrict anchors relative to True!
+    r_az_nocav = client.post(
+        "/api/auto-analyze/strip02",
+        json={
+            "mode": "additional_budget",
+            "granularity": "independent_fields",
+            "extra_copies": 1,
+            "allow_printing_over_cavities": False,
+            "pocket_margin_mm": 0.5,
+        },
+    )
+    assert r_az_nocav.status_code in (200, 422)
+    if r_az_nocav.status_code == 200:
+        n_true = sum(az_opt["anchor_count_by_field"].values())
+        n_false = sum(r_az_nocav.json()["optimization"]["anchor_count_by_field"].values())
+        assert n_false < n_true
+
+    # Original cached extraction stays completely unmutated with raw=None on BATCH
+    s2 = client.get("/api/samples/strip02").json()
+    b_ev = next(e for e in s2["ocr_evidence"] if e["field_type"] == "BATCH")
+    assert b_ev["raw"] is None
+    assert b_ev["visible_prefix"] == "5S" and b_ev["visible_suffix"] == "2437"
+
+    # 3. One-click auto-analyze for Dolo (strip01: 15 pockets)
+    r_do = client.post(
+        "/api/auto-analyze/strip01",
+        json={"mode": "additional_budget", "granularity": "independent_fields", "extra_copies": 1},
+    )
+    assert r_do.status_code == 200, r_do.text
+    do_opt = r_do.json()["optimization"]
+    assert len(do_opt["result"]["baseline_snapshot"]["geometry"]["cells"]) == 15
+    assert do_opt["result"]["independent_check_passed"] is True
+
+    # 4. One-click auto-analyze for Diamox (strip03: 15 pockets)
+    r_di = client.post(
+        "/api/auto-analyze/strip03",
+        json={"mode": "additional_budget", "granularity": "independent_fields", "extra_copies": 1},
+    )
+    assert r_di.status_code == 200, r_di.text
+    di_opt = r_di.json()["optimization"]
+    assert len(di_opt["result"]["baseline_snapshot"]["geometry"]["cells"]) == 15
+    assert di_opt["result"]["independent_check_passed"] is True
+
+    # 5. strip04 stays strictly on PII HOLD (zero optimization run)
+    r_v4 = client.post("/api/auto-analyze/strip04", json={})
+    assert r_v4.status_code == 200
+    v4 = r_v4.json()
+    assert v4["pii_hold"] is True
+    assert v4["optimization"] is None
+
+    # 6. Rectified foil photo overlay PNG
+    r_rf = client.get("/api/rectified-foil/strip02")
+    assert r_rf.status_code == 200
+    assert r_rf.content.startswith(b"\x89PNG")
+
+    # 7. Friendly error structure when formal real-photo optimize is called without confirmations
+    r_ref = client.post("/api/optimize/strip02", json={"mode": "additional_budget"})
+    assert r_ref.status_code == 422
+    detail = r_ref.json()["detail"]
+    assert isinstance(detail, dict)
+    assert "summary" in detail and isinstance(detail["items"], list) and detail["items"]
+
+    # 8. Two-point fallback invalidates prior opt_run_id!
+    r_tp = client.post(
+        "/api/ruler/strip02/two-point",
+        json={"p1_px": [100.0, 100.0], "p2_px": [100.0, 470.0], "known_distance_mm": 50.0},
+    )
+    assert r_tp.status_code == 200
+    assert r_tp.json()["status"] == "calibrated_two_point"
+    assert (
+        client.post(
+            "/api/compare-fragment/strip02",
+            json={"opt_run_id": az_opt["opt_run_id"], "outgoing_cells": ["C01"]},
+        ).status_code
+        == 409
+    )

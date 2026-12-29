@@ -42,6 +42,7 @@ from backend.vision.pocket_geometry import (
     PocketProposal,
     PocketSource,
     apply_dihedral_transform_point,
+    attach_cavity_keep_outs,
     build_clipped_voronoi_partition,
     project_pockets_to_foil,
     validate_partition_topology,
@@ -738,6 +739,7 @@ def validate_and_apply_reviewer_confirmation(
         cavity_polygons = [
             Polygon2D.model_validate(item["polygon_foil_rectified"]) for item in projected_pockets
         ]
+        cells = attach_cavity_keep_outs(cells, cavity_polygons)
 
     # Section 6: Partition topology validation BEFORE StripGeometry construction
     topo_val = validate_partition_topology(

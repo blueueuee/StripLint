@@ -13,11 +13,18 @@ from backend.engine.verifier import VerificationDiscrepancyError, verify_candida
 from backend.vision.redesign_simulation import (
     FieldTemplateAssumptions,
     HypotheticalRedesignAssumptions,
+    ProvisionalAutoAnalysisResult,
+    SmartReviewGroup,
+    SmartReviewSummary,
     build_canonical_synthetic_simulation,
     build_design_simulation_snapshot,
+    build_provisional_real_photo_simulation,
+    build_smart_review_summary,
     check_template_overflow,
     compare_fragment_before_after,
+    run_provisional_real_photo_redesign,
     run_redesign_optimization,
+    select_auto_audit_plan,
 )
 from backend.vision.reviewer_workflow import ConfirmedDesignHandoff
 from backend.vision.types import VisionValidationReport
@@ -571,6 +578,7 @@ class TestFragmentComparisonAndOverflowDetection:
             pocket_margin_mm=0.5,
             printable_margin_mm=1.0,
             placement_granularity="independent_fields",
+            allow_printing_over_cavities=False,
             allow_relocation_of_existing=False,
             field_templates=[
                 FieldTemplateAssumptions(
@@ -600,13 +608,23 @@ class TestFragmentComparisonAndOverflowDetection:
             ],
         )
         sim = build_design_simulation_snapshot(handoff, assump)
-        # Cell A's pocket_keep_out leaves < 2 mm margin -> ZERO anchors created in cell A, explicit warnings!
+        # Cell A's pocket_keep_out leaves < 2 mm margin -> ZERO anchors created in cell A when strict!
         assert any("Cell A" in w for w in sim.fit_warnings)
         assert sim.snapshot.process_profile is not None
         assert not any(a.cell_id == "A" for a in sim.snapshot.process_profile.anchors)
         # Templates were NEVER shrunk below declared dimensions
         for tpl in sim.snapshot.process_profile.text_templates:
             assert tpl.height == pytest.approx(4.0)
+
+        # With allow_printing_over_cavities=True (lidding-foil default), Cell A CAN host print anchors
+        # while cell.pocket_keep_out stays intact for cutting-seam cavity-cut protection!
+        sim_over = build_design_simulation_snapshot(
+            handoff, assump.model_copy(update={"allow_printing_over_cavities": True})
+        )
+        assert sim_over.snapshot.process_profile is not None
+        assert any(a.cell_id == "A" for a in sim_over.snapshot.process_profile.anchors)
+        cell_a_geom = next(c for c in sim_over.snapshot.geometry.cells if c.cell_id == "A")
+        assert cell_a_geom.pocket_keep_out is not None
 
         # Direct overflow detection catches any instance larger than its template bounds
         sim_cg = build_canonical_synthetic_simulation("CG", granularity="independent_fields")
@@ -926,3 +944,489 @@ class TestFragmentComparisonAndOverflowDetection:
         )
         assert res.solver_status in (SolverProofStatus.OPTIMAL, SolverProofStatus.FEASIBLE)
         assert res.independent_check_passed is True
+
+
+class TestStage5BProvisionalAutoRedesignAndSmartReview:
+    def test_movable_existing_instance_gets_original_site_anchor_and_relocates_cleanly(
+        self,
+    ) -> None:
+        """Stage 5B Req 1: editable VISIBLE instances stay MOVABLE via original-site anchors."""
+        handoff = _make_photo_audit_handoff(batch_unreadable=False)
+        # Seed 2 copies per field (cells A & B) at custom off-center positions that do NOT lie
+        # inside the auto-generated default band anchors (2 copies -> non-zero joint scarcity bound!)
+        custom_instances = [
+            handoff.instances[0].model_copy(update={"polygon": _rect(235.0, 75.0, 345.0, 100.0)}),
+            handoff.instances[1].model_copy(update={"polygon": _rect(235.0, 110.0, 335.0, 132.0)}),
+            handoff.instances[2].model_copy(update={"polygon": _rect(235.0, 75.0, 345.0, 100.0)}),
+            handoff.instances[3].model_copy(update={"polygon": _rect(235.0, 110.0, 345.0, 135.0)}),
+            handoff.instances[0].model_copy(
+                update={
+                    "instance_id": "inst-name-a",
+                    "cell_hint": "A",
+                    "polygon": _rect(35.0, 75.0, 145.0, 100.0),
+                }
+            ),
+            handoff.instances[1].model_copy(
+                update={
+                    "instance_id": "inst-str-a",
+                    "cell_hint": "A",
+                    "polygon": _rect(35.0, 110.0, 135.0, 132.0),
+                }
+            ),
+            handoff.instances[2].model_copy(
+                update={
+                    "instance_id": "inst-batch-a",
+                    "cell_hint": "A",
+                    "polygon": _rect(35.0, 75.0, 145.0, 100.0),
+                }
+            ),
+            handoff.instances[3].model_copy(
+                update={
+                    "instance_id": "inst-exp-a",
+                    "cell_hint": "A",
+                    "polygon": _rect(35.0, 110.0, 145.0, 135.0),
+                }
+            ),
+        ]
+        eng_val = validate_design(
+            ValidateRequest(
+                revision=handoff.child_revision,
+                geometry=handoff.geometry,
+                instances=custom_instances,
+            )
+        )
+        handoff_custom = handoff.model_copy(
+            update={"instances": custom_instances, "engine_validation": eng_val}
+        )
+
+        assump = HypotheticalRedesignAssumptions(
+            source_strip_id=handoff_custom.strip_id,
+            source_photo_revision_id=handoff_custom.child_revision.revision_id,
+            source_photo_revision_digest=handoff_custom.child_revision.revision_digest,
+            assumptions_accepted_by_reviewer=True,
+            reviewer="reviewer-alice",
+            strip_width_mm=90.0,
+            strip_height_mm=60.0,
+            printable_margin_mm=1.0,
+            allow_printing_over_cavities=True,
+            allow_relocation_of_existing=True,
+            placement_granularity="independent_fields",
+            field_templates=[
+                FieldTemplateAssumptions(
+                    field=FieldType.NAME,
+                    width_mm=16.0,
+                    height_mm=4.0,
+                    layer=LayerType.REGISTERED_ARTWORK,
+                ),
+                FieldTemplateAssumptions(
+                    field=FieldType.STRENGTH,
+                    width_mm=14.0,
+                    height_mm=4.0,
+                    layer=LayerType.REGISTERED_ARTWORK,
+                ),
+                FieldTemplateAssumptions(
+                    field=FieldType.BATCH,
+                    width_mm=16.0,
+                    height_mm=4.0,
+                    layer=LayerType.VARIABLE_CODER,
+                ),
+                FieldTemplateAssumptions(
+                    field=FieldType.EXPIRY,
+                    width_mm=16.0,
+                    height_mm=4.0,
+                    layer=LayerType.VARIABLE_CODER,
+                ),
+            ],
+        )
+
+        sim = build_design_simulation_snapshot(handoff_custom, assump)
+        assert not sim.blockers
+        # All 8 editable VISIBLE instances must be MOVABLE (NOT forced LOCKED!)
+        assert all(i.permission == PlacementPermission.MOVABLE for i in sim.snapshot.instances)
+
+        res_keep = run_redesign_optimization(
+            sim,
+            mode="fixed_budget",
+            allow_relocation=False,
+            protect_floors=True,
+        )
+        assert res_keep.solver_status == SolverProofStatus.OPTIMAL
+        assert res_keep.independent_check_passed is True
+
+        res_move = run_redesign_optimization(
+            sim,
+            mode="fixed_budget",
+            allow_relocation=True,
+            protect_floors=True,
+        )
+        assert res_move.solver_status == SolverProofStatus.OPTIMAL
+        assert res_move.independent_check_passed is True
+        assert res_move.added_area_mm2 == pytest.approx(0.0)
+        assert res_move.optimized_kpi is not None
+        assert res_move.optimized_kpi.joint_successes > res_move.baseline_kpi.joint_successes
+
+    def test_select_auto_audit_plan_routes_by_cell_count_and_grid_shape(self) -> None:
+        from shared.schemas import ExecutionMode
+        from shared.schemas.fixtures.builder import build_grid_geometry
+
+        g_5 = build_grid_geometry(1, 5, 18.0, 20.0)
+        p_5 = select_auto_audit_plan(g_5)
+        assert p_5.execution_mode == ExecutionMode.EXHAUSTIVE
+
+        g_10 = build_grid_geometry(2, 5, 20.0, 20.0)
+        p_10 = select_auto_audit_plan(g_10)
+        assert p_10.execution_mode == ExecutionMode.EXHAUSTIVE
+
+        g_15_grid = build_grid_geometry(3, 5, 18.0, 18.0)
+        p_15_grid = select_auto_audit_plan(g_15_grid)
+        assert p_15_grid.execution_mode == ExecutionMode.RECTANGULAR
+
+        g_15_voronoi = g_15_grid.model_copy(update={"grid_shape": None})
+        p_15_vor = select_auto_audit_plan(g_15_voronoi, sampling_seed=99, sampling_size=50)
+        assert p_15_vor.execution_mode == ExecutionMode.SAMPLED
+        assert p_15_vor.sampling_seed == 99
+        assert p_15_vor.sampling_size == 50
+
+    def test_build_smart_review_summary_groups_all_review_dimensions(self) -> None:
+        from backend.vision.ocr_evidence import OcrPartialEvidence
+
+        handoff = _make_photo_audit_handoff(batch_unreadable=True)
+        # Add trademark variant, multilingual alias, and truncated stub
+        extra_insts = [
+            *handoff.instances,
+            Instance(
+                instance_id="inst-name-tm",
+                type=FieldType.NAME,
+                raw="DEMOSTAT-500®",
+                polygon=_rect(20.0, 20.0, 120.0, 40.0),
+                layer=LayerType.REGISTERED_ARTWORK,
+                observation_state=ObservationState.VISIBLE,
+                review_state=ReviewState.UNREVIEWED,
+            ),
+            Instance(
+                instance_id="inst-name-hi",
+                type=FieldType.NAME,
+                raw="डेमोस्टैट-५००",
+                polygon=_rect(20.0, 60.0, 120.0, 80.0),
+                layer=LayerType.REGISTERED_ARTWORK,
+                observation_state=ObservationState.VISIBLE,
+                review_state=ReviewState.UNREVIEWED,
+            ),
+            Instance(
+                instance_id="inst-name-stub",
+                type=FieldType.NAME,
+                raw="-500",
+                polygon=_rect(20.0, 170.0, 60.0, 195.0),
+                layer=LayerType.REGISTERED_ARTWORK,
+                observation_state=ObservationState.PARTIAL,
+                review_state=ReviewState.UNREVIEWED,
+                issue="Cut off at bottom edge",
+            ),
+        ]
+        ext = ExtractResponse(
+            revision=handoff.child_revision,
+            instances=extra_insts,
+            model_used="gemini-helium",
+            manual_review_required=True,
+        )
+        ocr_ev = [
+            OcrPartialEvidence(
+                instance_id="inst-batch-b",
+                field_type="BATCH",
+                raw=None,
+                original_raw=None,
+                visible_prefix="5S",
+                visible_suffix="2437",
+                display_candidate="B.NO.5S?2437",
+                display_is_placeholder=True,
+                uncertainty_status="unreadable",
+                uncertainty_reason="Crease across interior digits",
+                requires_human_confirmation=True,
+            )
+        ]
+        pockets = [
+            {
+                "pocket_id": "P01",
+                "confidence": 0.92,
+                "ambiguous": False,
+                "size_discrepancy_flagged": False,
+            },
+            {
+                "pocket_id": "P02",
+                "confidence": 0.42,
+                "ambiguous": True,
+                "size_discrepancy_flagged": True,
+            },
+        ]
+        foil_quad = {
+            "found": True,
+            "touches_image_border": True,
+            "border_contact_edges": ["left"],
+            "cropped_review_required": True,
+        }
+        ruler_res = {
+            "status": "calibrated_single_axis",
+            "strip_width_mm": 90.0,
+            "strip_height_mm": 60.0,
+            "uncertainty_mm": 1.2,
+            "requires_human_confirmation": True,
+        }
+        orient_rank = {
+            "ambiguous": True,
+            "requires_user_choice": True,
+            "top_transform": "0deg",
+        }
+
+        summary = build_smart_review_summary(
+            ext,
+            pockets,
+            foil_quad,
+            ocr_evidence=ocr_ev,
+            ruler_result=ruler_res,
+            orientation_ranking=orient_rank,
+        )
+        assert isinstance(summary, SmartReviewSummary)
+        cats = {g.category: g for g in summary.groups}
+        assert "consistent_fields" in cats
+        assert "ambiguous_characters" in cats
+        assert "truncated_fragments" in cats
+        assert "possible_aliases" in cats
+        assert "geometry_uncertainties" in cats
+        assert "ruler_uncertainties" in cats
+        assert isinstance(cats["ambiguous_characters"], SmartReviewGroup)
+        assert cats["ambiguous_characters"].requires_action is True
+        assert any(
+            it.get("display_candidate") == "B.NO.5S?2437"
+            for it in cats["ambiguous_characters"].items
+        )
+        assert cats["possible_aliases"].requires_action is True
+        assert cats["truncated_fragments"].item_count >= 1
+        assert "BATCH" in summary.unresolved_fields
+        assert summary.required_actions_count >= 3
+
+    def test_provisional_real_photo_redesign_5pocket_irregular_and_15pocket_voronoi(
+        self,
+    ) -> None:
+        """Stage 5B Req 2 & 5: provisional redesign on 5-pocket irregular 2-1-2 AND 15-pocket strip."""
+        from backend.vision.pocket_geometry import build_clipped_voronoi_partition
+
+        # --- Case 1: 5-pocket irregular quincunx (2-1-2, like Azimax) with unreadable BATCH ---
+        outline_5 = _rect(0.0, 0.0, 500.0, 900.0)
+        centers_5 = [
+            (130.0, 180.0),
+            (370.0, 180.0),
+            (250.0, 450.0),
+            (130.0, 720.0),
+            (370.0, 720.0),
+        ]
+        cells_5, seams_5 = build_clipped_voronoi_partition(centers_5, outline_5)
+        assert len(cells_5) == 5
+
+        rev_5 = SourceRevision(
+            revision_id="rev-5p-photo",
+            parent_revision_id=None,
+            design_id="design-5p",
+            product_id="prod-5p",
+            source_permission="authorized_synthetic_demo",
+            artifact_digest=compute_canonical_digest({"strip": "5p-quincunx"}),
+            side="foil_back",
+            width=500.0,
+            height=900.0,
+            unit="px",
+            forward_transform=Transform2D.identity(),
+            inverse_transform=Transform2D.identity(),
+            scale_evidence="uncalibrated_photo_px",
+            evidence_level=EvidenceLevel.PHOTO_AUDIT,
+            reviewer="auto_extract",
+            timestamp=datetime(2026, 12, 29, 12, 0, tzinfo=UTC),
+            model_provenance="test-5p",
+        )
+        ext_5 = ExtractResponse(
+            revision=rev_5,
+            instances=[
+                Instance(
+                    instance_id="p5-name-1",
+                    type=FieldType.NAME,
+                    raw="QUINCUX™-500",
+                    polygon=_rect(160.0, 400.0, 340.0, 440.0),
+                    layer=LayerType.REGISTERED_ARTWORK,
+                    observation_state=ObservationState.VISIBLE,
+                    review_state=ReviewState.UNREVIEWED,
+                ),
+                Instance(
+                    instance_id="p5-name-2",
+                    type=FieldType.NAME,
+                    raw="QUINCUX-500",
+                    polygon=_rect(60.0, 120.0, 200.0, 160.0),
+                    layer=LayerType.REGISTERED_ARTWORK,
+                    observation_state=ObservationState.VISIBLE,
+                    review_state=ReviewState.UNREVIEWED,
+                ),
+                Instance(
+                    instance_id="p5-str-1",
+                    type=FieldType.STRENGTH,
+                    raw="500 mg",
+                    polygon=_rect(160.0, 460.0, 310.0, 495.0),
+                    layer=LayerType.REGISTERED_ARTWORK,
+                    observation_state=ObservationState.VISIBLE,
+                    review_state=ReviewState.UNREVIEWED,
+                ),
+                Instance(
+                    instance_id="p5-batch-1",
+                    type=FieldType.BATCH,
+                    raw=None,
+                    polygon=_rect(160.0, 505.0, 340.0, 540.0),
+                    layer=LayerType.VARIABLE_CODER,
+                    observation_state=ObservationState.UNREADABLE,
+                    review_state=ReviewState.UNREVIEWED,
+                    issue="Crease across digits",
+                ),
+                Instance(
+                    instance_id="p5-exp-1",
+                    type=FieldType.EXPIRY,
+                    raw="EXP 09/2028",
+                    polygon=_rect(160.0, 550.0, 340.0, 585.0),
+                    layer=LayerType.VARIABLE_CODER,
+                    observation_state=ObservationState.VISIBLE,
+                    review_state=ReviewState.UNREVIEWED,
+                ),
+            ],
+            model_used="gemini-helium",
+            manual_review_required=True,
+        )
+        ext_5_digest_before = compute_canonical_digest(ext_5)
+
+        sim_5 = build_provisional_real_photo_simulation(
+            strip_id="strip-5p-demo",
+            ext=ext_5,
+            strip_width_mm=42.0,
+            strip_height_mm=74.0,
+            cells=cells_5,
+            seams=seams_5,
+            outline=outline_5,
+            measurement_source="ruler_direct_parallel",
+            selected_transform="0deg",
+        )
+        assert not sim_5.blockers
+        assert len(sim_5.snapshot.geometry.cells) == 5
+        assert sim_5.snapshot.revision.evidence_level == EvidenceLevel.DESIGN_SIMULATION
+        assert (
+            sim_5.assumptions_summary["provisional_status"] == "PROVISIONAL_HYPOTHETICAL_SIMULATION"
+        )
+        assert sim_5.assumptions_summary["human_confirmed"] is False
+        assert (
+            sim_5.assumptions_summary["synthetic_placeholders_used"]["BATCH"]
+            == "[SYNTHETIC_PLACEHOLDER:BATCH-SIM]"
+        )
+        # Source PHOTO_AUDIT extract stays 100% untouched
+        assert compute_canonical_digest(ext_5) == ext_5_digest_before
+
+        opt_5 = run_provisional_real_photo_redesign(
+            sim_5,
+            mode="additional_budget",
+            extra_copies=1,
+            fixed_sites_only=False,
+            allow_relocation=True,
+        )
+        assert opt_5.solver_status == SolverProofStatus.OPTIMAL
+        assert opt_5.independent_check_passed is True
+        assert opt_5.optimized_kpi is not None
+        assert opt_5.optimized_kpi.joint_successes > opt_5.baseline_kpi.joint_successes
+
+        # Verify ProvisionalAutoAnalysisResult wrapper validates cleanly
+        auto_bundle = ProvisionalAutoAnalysisResult(
+            strip_id="strip-5p-demo",
+            measurement_source="ruler_direct_parallel",
+            strip_width_mm=42.0,
+            strip_height_mm=74.0,
+            pocket_count=5,
+            selected_transform="0deg",
+            smart_review=build_smart_review_summary(ext_5, [], None),
+            simulation=sim_5,
+            optimization=opt_5,
+        )
+        assert auto_bundle.human_confirmed is False
+        assert auto_bundle.provisional_label == "PROVISIONAL_HYPOTHETICAL_SIMULATION"
+
+        # --- Case 2: 15-pocket irregular Voronoi strip (like Dolo/Diamox) ---
+        outline_15 = _rect(0.0, 0.0, 600.0, 950.0)
+        centers_15 = [(100.0 + c * 200.0, 95.0 + r * 190.0) for r in range(5) for c in range(3)]
+        cells_15, seams_15 = build_clipped_voronoi_partition(centers_15, outline_15)
+        assert len(cells_15) == 15
+
+        rev_15 = rev_5.model_copy(
+            update={
+                "revision_id": "rev-15p-photo",
+                "width": 600.0,
+                "height": 950.0,
+            }
+        )
+        ext_15 = ExtractResponse(
+            revision=rev_15,
+            instances=[
+                Instance(
+                    instance_id="p15-name-1",
+                    type=FieldType.NAME,
+                    raw="FIFTEEN-500",
+                    polygon=_rect(220.0, 400.0, 380.0, 435.0),
+                    layer=LayerType.REGISTERED_ARTWORK,
+                    observation_state=ObservationState.VISIBLE,
+                    review_state=ReviewState.UNREVIEWED,
+                ),
+                Instance(
+                    instance_id="p15-str-1",
+                    type=FieldType.STRENGTH,
+                    raw="500 mg",
+                    polygon=_rect(220.0, 445.0, 360.0, 475.0),
+                    layer=LayerType.REGISTERED_ARTWORK,
+                    observation_state=ObservationState.VISIBLE,
+                    review_state=ReviewState.UNREVIEWED,
+                ),
+                Instance(
+                    instance_id="p15-batch-1",
+                    type=FieldType.BATCH,
+                    raw="B.NO.F1501",
+                    polygon=_rect(220.0, 485.0, 380.0, 515.0),
+                    layer=LayerType.VARIABLE_CODER,
+                    observation_state=ObservationState.VISIBLE,
+                    review_state=ReviewState.UNREVIEWED,
+                ),
+                Instance(
+                    instance_id="p15-exp-1",
+                    type=FieldType.EXPIRY,
+                    raw="EXP 11/2029",
+                    polygon=_rect(220.0, 525.0, 380.0, 555.0),
+                    layer=LayerType.VARIABLE_CODER,
+                    observation_state=ObservationState.VISIBLE,
+                    review_state=ReviewState.UNREVIEWED,
+                ),
+            ],
+            model_used="gemini-helium",
+            manual_review_required=True,
+        )
+
+        sim_15 = build_provisional_real_photo_simulation(
+            strip_id="strip-15p-demo",
+            ext=ext_15,
+            strip_width_mm=58.0,
+            strip_height_mm=93.0,
+            cells=cells_15,
+            seams=seams_15,
+            outline=outline_15,
+            measurement_source="ruler_direct_parallel",
+            selected_transform="0deg",
+            sampling_seed=42,
+            sampling_size=40,
+        )
+        assert not sim_15.blockers
+        assert len(sim_15.snapshot.geometry.cells) == 15
+        opt_15 = run_provisional_real_photo_redesign(
+            sim_15,
+            mode="additional_budget",
+            extra_copies=1,
+            fixed_sites_only=True,
+        )
+        assert opt_15.solver_status in (SolverProofStatus.OPTIMAL, SolverProofStatus.FEASIBLE)
+        assert opt_15.independent_check_passed is True
+        assert opt_15.optimized_kpi is not None
+        assert opt_15.optimized_kpi.joint_successes > opt_15.baseline_kpi.joint_successes

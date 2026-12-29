@@ -1,4 +1,4 @@
-/* Coordinate-invariant zoom/pan canvases with genuine warped overlay & full cavity polygons. */
+/* Coordinate-invariant zoom/pan canvases with warped overlay, raw/refined cavities, and 2-point ruler fallback. */
 (function (root) {
   "use strict";
 
@@ -41,11 +41,32 @@
     ctx.restore();
   }
 
+  function clearCanvas(id, message) {
+    const cv = document.getElementById(id);
+    if (!cv) return;
+    const cw = cv.clientWidth || 640, ch = cv.clientHeight || 340;
+    if (cv.width !== cw || cv.height !== ch) { cv.width = cw; cv.height = ch; }
+    const ctx = cv.getContext("2d");
+    ctx.clearRect(0, 0, cv.width, cv.height);
+    if (message) {
+      ctx.fillStyle = "#64748b";
+      ctx.font = "12px system-ui, sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText(message, cv.width / 2, cv.height / 2);
+      ctx.textAlign = "left";
+    }
+  }
+
   function renderFront(wb) {
     const cv = document.getElementById("frontCanvas");
     const img = wb.frontImg;
     const d = wb.data;
-    if (!cv || !d || d.kind !== "real_photo" || !img.complete || !img.naturalWidth) return;
+    if (!cv) return;
+    if (!d || d.kind !== "real_photo") {
+      clearCanvas("frontCanvas", "Synthetic fixture — no real front photo.");
+      return;
+    }
+    if (!img.complete || !img.naturalWidth) return;
     const tf = fitTransform(cv, img.naturalWidth, img.naturalHeight, wb.view);
     wb.frontTf = tf;
     const ctx = cv.getContext("2d");
@@ -60,15 +81,24 @@
     }
     drawQuadHandles(ctx, tf, d.front_quad.corners_tl_tr_br_bl_px, "#38bdf8");
 
+    const showRaw = document.getElementById("lyrRawCavity") && document.getElementById("lyrRawCavity").checked;
     const showCav = document.getElementById("lyrCavity").checked;
     const showCen = document.getElementById("lyrCenters").checked;
     (d.pockets || []).forEach((p, idx) => {
       const sel = idx === wb.selectedPocketIdx;
-      const col = sel ? "#fff" : (p.size_discrepancy_flagged || p.ambiguous ? "#f59e0b" : "#22c55e");
+      const col = sel ? "#fff" : (p.size_discrepancy_flagged || p.ambiguous || p.glare_protrusion_clipped ? "#f59e0b" : "#22c55e");
+      if (showRaw && Array.isArray(p.raw_contour_points_front_px) && p.raw_contour_points_front_px.length >= 3) {
+        ctx.save();
+        polyPath(ctx, tf, p.raw_contour_points_front_px);
+        ctx.strokeStyle = "#f472b6"; ctx.lineWidth = 1.5; ctx.setLineDash([4, 3]); ctx.stroke();
+        ctx.restore();
+      }
       if (showCav && Array.isArray(p.contour_points_front_px) && p.contour_points_front_px.length >= 3) {
         ctx.save();
         polyPath(ctx, tf, p.contour_points_front_px);
-        ctx.fillStyle = p.size_discrepancy_flagged ? "rgba(245,158,11,0.16)" : "rgba(34,197,94,0.14)";
+        ctx.fillStyle = p.glare_protrusion_clipped
+          ? "rgba(245,158,11,0.16)"
+          : (p.size_discrepancy_flagged ? "rgba(245,158,11,0.16)" : "rgba(34,197,94,0.14)");
         ctx.fill();
         ctx.strokeStyle = col; ctx.lineWidth = sel ? 3 : 2; ctx.stroke();
         ctx.restore();
@@ -87,14 +117,18 @@
     const cv = document.getElementById("foilCanvas");
     const img = wb.foilImg;
     const d = wb.data;
-    if (!cv || !d || d.kind !== "real_photo" || !img.complete || !img.naturalWidth) return;
+    if (!cv) return;
+    if (!d || d.kind !== "real_photo") {
+      clearCanvas("foilCanvas", "Synthetic fixture — no real foil photo.");
+      return;
+    }
+    if (!img.complete || !img.naturalWidth) return;
     const tf = fitTransform(cv, img.naturalWidth, img.naturalHeight, wb.view);
     wb.foilTf = tf;
     const ctx = cv.getContext("2d");
     ctx.clearRect(0, 0, cv.width, cv.height);
     ctx.drawImage(img, tf.ox, tf.oy, img.naturalWidth * tf.scale, img.naturalHeight * tf.scale);
 
-    // Genuine OpenCV perspective-warped front-over-foil RGBA overlay
     const opacity = Number(document.getElementById("warpOpacity").value) / 100;
     if (document.getElementById("lyrWarp").checked && opacity > 0.01 && wb.warpImg.complete && wb.warpImg.naturalWidth) {
       ctx.save();
@@ -142,7 +176,6 @@
       });
     }
 
-    // Actual projected full cavity polygons (never circular approximation!)
     if (document.getElementById("lyrCavity").checked) {
       (d.projected_cavities || []).forEach(item => {
         const pts = item.polygon_foil_image_px || [];
@@ -165,7 +198,6 @@
       });
     }
 
-    // Extracted text polygons
     if (document.getElementById("lyrText").checked && d.extraction && d.extraction.instances) {
       d.extraction.instances.forEach(inst => {
         const sel = inst.instance_id === wb.selectedInstId;
@@ -181,6 +213,63 @@
     }
 
     drawQuadHandles(ctx, tf, corners, "#22c55e");
+  }
+
+  function renderRulerCanvas(wb) {
+    const cv = document.getElementById("rulerCanvas");
+    if (!cv) return;
+    if (!wb.data || wb.data.kind !== "real_photo") {
+      clearCanvas("rulerCanvas", "No ruler photograph for synthetic fixture.");
+      return;
+    }
+    const img = wb.rulerImg;
+    if (!img || !img.complete || !img.naturalWidth) {
+      clearCanvas("rulerCanvas", "Loading ruler photo...");
+      return;
+    }
+    const tf = fitTransform(cv, img.naturalWidth, img.naturalHeight, { zoom: 1, panX: 0, panY: 0 });
+    wb.rulerTf = tf;
+    const ctx = cv.getContext("2d");
+    ctx.clearRect(0, 0, cv.width, cv.height);
+    ctx.drawImage(img, tf.ox, tf.oy, img.naturalWidth * tf.scale, img.naturalHeight * tf.scale);
+
+    const pts = wb.twoPoints || [];
+    if (pts.length === 2) {
+      const [x1, y1] = imgToScreen(tf, pts[0][0], pts[0][1]);
+      const [x2, y2] = imgToScreen(tf, pts[1][0], pts[1][1]);
+      ctx.save();
+      ctx.strokeStyle = "#38bdf8"; ctx.lineWidth = 2.5;
+      ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
+      ctx.restore();
+    }
+    pts.forEach((p, idx) => {
+      const [sx, sy] = imgToScreen(tf, p[0], p[1]);
+      ctx.fillStyle = "#facc15";
+      ctx.beginPath(); ctx.arc(sx, sy, 6, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = "#04141b"; ctx.font = "bold 9px system-ui, sans-serif";
+      ctx.fillText(String(idx + 1), sx - 3, sy + 3);
+    });
+  }
+
+  function bindRulerCanvas(wb) {
+    const cv = document.getElementById("rulerCanvas");
+    if (!cv) return;
+    cv.addEventListener("pointerdown", e => {
+      if (!wb.twoPointMode || !wb.data || wb.data.kind !== "real_photo" || !wb.rulerTf) return;
+      const r = cv.getBoundingClientRect();
+      const [ix, iy] = screenToImg(wb.rulerTf, e.clientX - r.left, e.clientY - r.top);
+      const img = wb.rulerImg;
+      const cx = Math.max(0, Math.min(img.naturalWidth - 1, Math.round(ix * 100) / 100));
+      const cy = Math.max(0, Math.min(img.naturalHeight - 1, Math.round(iy * 100) / 100));
+      if ((wb.twoPoints || []).length >= 2) wb.twoPoints = [];
+      wb.twoPoints.push([cx, cy]);
+      document.getElementById("btnApplyTwoPoint").disabled = wb.twoPoints.length !== 2;
+      document.getElementById("tpReadout").textContent =
+        wb.twoPoints.length === 2
+          ? `Points: P1=(${wb.twoPoints[0][0]}, ${wb.twoPoints[0][1]}) · P2=(${wb.twoPoints[1][0]}, ${wb.twoPoints[1][1]}) · span=${Math.hypot(wb.twoPoints[1][0] - wb.twoPoints[0][0], wb.twoPoints[1][1] - wb.twoPoints[0][1]).toFixed(1)} px`
+          : `Points selected: ${wb.twoPoints.length} / 2`;
+      renderRulerCanvas(wb);
+    });
   }
 
   function bindInteractiveCanvas(wb, id, kind) {
@@ -224,7 +313,7 @@
           shape_kind: "ellipse", contour_points_front_px: [], contour_points_norm: [], size_discrepancy_flagged: false,
         });
         wb.selectedPocketIdx = d.pockets.length - 1;
-        wb.invalidate("Added pocket center; reprojecting geometry.");
+        wb.invalidate("Added pocket center; prior optimization results cleared.");
         wb.reproject();
         return;
       }
@@ -298,18 +387,24 @@
               if (Array.isArray(p.contour_points_front_px) && p.contour_points_front_px.length >= 3) {
                 p.contour_points_norm = p.contour_points_front_px.map(pt => {
                   const [cu, cv2] = G.applyHomography(fh, pt);
-                  return [Math.max(0, Math.min(1, Math.round(cu * 1e5) / 1e5)), Math.max(0, Math.min(1, Math.round(cv2 * 1e5) / 1e5))];
+                  return [Math.round(cu * 1e5) / 1e5, Math.round(cv2 * 1e5) / 1e5];
+                });
+              }
+              if (Array.isArray(p.raw_contour_points_front_px) && p.raw_contour_points_front_px.length >= 3) {
+                p.raw_contour_points_norm = p.raw_contour_points_front_px.map(pt => {
+                  const [cu, cv2] = G.applyHomography(fh, pt);
+                  return [Math.round(cu * 1e5) / 1e5, Math.round(cv2 * 1e5) / 1e5];
                 });
               }
             });
           }
         }
-        wb.invalidate("Boundary corner moved; dependent geometry & confirmations invalidated.");
+        wb.invalidate("Boundary corner moved; dependent geometry, confirmations, and prior optimization results cleared.");
         wb.reproject();
         wb.refreshWarp();
       }
     });
   }
 
-  root.WBCanvas = { renderFront, renderFoil, bindInteractiveCanvas };
+  root.WBCanvas = { renderFront, renderFoil, renderRulerCanvas, bindInteractiveCanvas, bindRulerCanvas, clearCanvas };
 })(window);
