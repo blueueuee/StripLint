@@ -11,6 +11,7 @@ import base64
 import binascii
 import hashlib
 import io
+import threading
 import warnings
 
 from PIL import Image, ImageOps, UnidentifiedImageError
@@ -121,6 +122,9 @@ def _check_dimensions(width: int, height: int, cfg: VisionConfig) -> None:
         )
 
 
+_WARNINGS_LOCK = threading.Lock()
+
+
 def ingest_image_bytes(
     raw_bytes: bytes,
     declared_mime: str | None = None,
@@ -156,7 +160,7 @@ def ingest_image_bytes(
             )
 
     try:
-        with warnings.catch_warnings():
+        with _WARNINGS_LOCK, warnings.catch_warnings():
             warnings.simplefilter("error", Image.DecompressionBombWarning)
             with Image.open(io.BytesIO(payload)) as img:
                 if img.format != expected_format:

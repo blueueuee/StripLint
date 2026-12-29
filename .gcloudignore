@@ -1,0 +1,39 @@
+# Version control & agent tooling
+.git/
+.github/
+.vscode/
+.idea/
+.agents/
+
+# Secrets & local data (CRITICAL: never upload to Cloud Build)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+service-account*.json
+.striplint_data/
+tmp/
+uploads/
+
+# Python caches & virtualenvs
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Frontend local deps & build output (rebuilt inside Docker Stage 1)
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+frontend/tsconfig.tsbuildinfo
+
+# Tests & local docs
+tests/
+tools/
+*.pdf
+*.log
+skills-lock.json

@@ -19,9 +19,12 @@ from backend.vision.pocket_geometry import (
     DihedralTransform,
     PocketProposal,
     StripQuadProposal,
+    _extract_candidates_from_mask,
+    _propose_lattice_gaps,
     adjust_seams_away_from_cavities,
     apply_dihedral_transform_point,
     build_clipped_voronoi_partition,
+    build_grid_or_voronoi_partition,
     detect_pocket_proposals,
     detect_strip_quad,
     dihedral_homography,
@@ -1065,3 +1068,140 @@ def test_rank_front_to_foil_orientations_aspect_and_symmetry_honesty() -> None:
     assert ranking.ambiguous is True
     assert len(ranking.equivalent_transforms) >= 2
     assert ranking.symmetry_explanation is not None
+
+
+def test_build_grid_or_voronoi_partition_3x5_exact_22_seams() -> None:
+    outline = Polygon2D(
+        points=[
+            Point2D(x=0.0, y=0.0),
+            Point2D(x=500.0, y=0.0),
+            Point2D(x=500.0, y=300.0),
+            Point2D(x=0.0, y=300.0),
+        ]
+    )
+    rng = np.random.default_rng(7)
+    centers = [
+        (50.0 + c * 100.0 + float(rng.uniform(-4.0, 4.0)), 50.0 + r * 100.0 + float(rng.uniform(-4.0, 4.0)))
+        for r in range(3)
+        for c in range(5)
+    ]
+    cells, seams = build_grid_or_voronoi_partition(centers, outline)
+    assert len(cells) == 15
+    assert len(seams) == 22
+    for seam in seams:
+        xs = [p.x for p in seam.points]
+        ys = [p.y for p in seam.points]
+        is_horiz = (max(ys) - min(ys)) < 1e-3
+        is_vert = (max(xs) - min(xs)) < 1e-3
+        assert is_horiz or is_vert, f"Expected orthogonal seam, got {seam.points}"
+
+
+def test_build_grid_or_voronoi_partition_falls_back_to_voronoi_for_irregular() -> None:
+    outline = Polygon2D(
+        points=[
+            Point2D(x=0.0, y=0.0),
+            Point2D(x=300.0, y=0.0),
+            Point2D(x=300.0, y=300.0),
+            Point2D(x=0.0, y=300.0),
+        ]
+    )
+    quincunx = [(75.0, 75.0), (225.0, 75.0), (150.0, 150.0), (75.0, 225.0), (225.0, 225.0)]
+    cells_gv, seams_gv = build_grid_or_voronoi_partition(quincunx, outline)
+    cells_v, seams_v = build_clipped_voronoi_partition(quincunx, outline)
+    assert len(cells_gv) == len(cells_v) == 5
+    assert len(seams_gv) == len(seams_v)
+
+
+def test_extract_candidates_splits_merged_pair_by_area_and_aspect() -> None:
+    mask = np.zeros((400, 600), dtype=np.uint8)
+    for cx, cy in [(80, 90), (200, 90), (320, 90), (440, 90)]:
+        cv2.circle(mask, (cx, cy), 34, 255, thickness=-1)
+    # Pinched merged pair: aspect > 1.9, solidity < 0.90, area > 1.65 * single circle area
+    cv2.circle(mask, (200, 260), 34, 255, thickness=-1)
+    cv2.circle(mask, (262, 260), 34, 255, thickness=-1)
+    cands = _extract_candidates_from_mask(mask, float(400 * 600), "smooth", min_dim_px=400.0)
+    assert len(cands) == 6
+
+
+def test_detect_pocket_proposals_colored_pvc_cue3_under_glare() -> None:
+    img = np.full((380, 620, 3), (38, 42, 48), dtype=np.uint8)
+    # Blue PVC web
+    img[50:330, 50:570] = (32, 82, 168)
+    # Warm/amber-tinted domes (high LAB chroma contrast vs blue PVC)
+    for r in range(2):
+        for c in range(4):
+            cx = 120 + c * 125
+            cy = 130 + r * 120
+            cv2.ellipse(img, (cx, cy), (40, 32), 0, 0, 360, (195, 168, 120), -1)
+    # Specular white glare patch on one corner
+    cv2.ellipse(img, (150, 95), (60, 28), -15, 0, 360, (250, 252, 255), -1)
+    res = detect_pocket_proposals(img)
+    assert res.diagnostics["cue3_raw_count"] > 0
+    assert len(res.proposals) >= 6
+
+
+def test_propose_lattice_gaps_partial_grid_occupancy_060() -> None:
+    # 9 of 15 slots in a regular 3x5 lattice (occupancy = 0.60, confidence = 0.56)
+    present_slots = [
+        (0, 0),
+        (0, 1),
+        (0, 2),
+        (0, 4),
+        (1, 0),
+        (1, 2),
+        (1, 3),
+        (2, 1),
+        (2, 4),
+    ]
+    proposals = [
+        PocketProposal(
+            pocket_id=f"P{idx:02d}",
+            x_front_px=float((0.1 + 0.2 * ci) * 500.0),
+            y_front_px=float((0.2 + 0.3 * ri) * 300.0),
+            u_norm=0.1 + 0.2 * ci,
+            v_norm=0.2 + 0.3 * ri,
+            rx_norm=0.06,
+            ry_norm=0.08,
+            angle_deg=0.0,
+            confidence=0.56,
+            source="smooth_interior_cue",
+        )
+        for idx, (ri, ci) in enumerate(present_slots, start=1)
+    ]
+    gaps, diag = _propose_lattice_gaps(proposals, np.eye(3, dtype=np.float32), 500, 300)
+    assert diag["regular_lattice_detected"] is True
+    assert diag["occupancy"] == pytest.approx(0.60, abs=1e-4)
+    assert len(gaps) == 6
+    assert all(g.ambiguous is True and g.confirmed is False for g in gaps)
+
+
+def test_build_grid_or_voronoi_partition_prunes_outlier_and_sets_row_col() -> None:
+    outline = Polygon2D(
+        points=[
+            Point2D(x=0.0, y=0.0),
+            Point2D(x=500.0, y=0.0),
+            Point2D(x=500.0, y=300.0),
+            Point2D(x=0.0, y=300.0),
+        ]
+    )
+    rng = np.random.default_rng(19)
+    centers = [
+        (
+            50.0 + c * 100.0 + float(rng.uniform(-3.0, 3.0)),
+            50.0 + r * 100.0 + float(rng.uniform(-3.0, 3.0)),
+        )
+        for r in range(3)
+        for c in range(5)
+    ]
+    # Add 1 spurious off-grid blob sitting > 0.30 * pitch from all 15 regular lattice nodes
+    centers.append((198.0, 102.0))
+
+    cells, seams = build_grid_or_voronoi_partition(centers, outline)
+    assert len(cells) == 15
+    assert len(seams) == 22
+    assert {(c.row, c.col) for c in cells} == {(r, c) for r in range(3) for c in range(5)}
+    for seam in seams:
+        xs = [p.x for p in seam.points]
+        ys = [p.y for p in seam.points]
+        assert (max(ys) - min(ys)) < 1e-3 or (max(xs) - min(xs)) < 1e-3
+

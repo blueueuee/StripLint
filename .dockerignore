@@ -1,0 +1,40 @@
+# Version control & editor
+.git/
+.github/
+.gitignore
+.vscode/
+.idea/
+.agents/
+
+# Secrets & local data (NEVER bake into image)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+service-account*.json
+.striplint_data/
+tmp/
+uploads/
+
+# Python caches & virtualenvs
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Frontend build artifacts & deps
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+frontend/tsconfig.tsbuildinfo
+
+# Tests & local reference docs
+tests/
+tools/
+*.pdf
+*.log
+skills-lock.json

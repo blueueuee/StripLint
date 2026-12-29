@@ -687,23 +687,30 @@ def _extract_and_fit_ticks(
     all_res = np.abs(positions - (a_lin + all_ks * b_lin))
     refined_mask = all_res <= min(2.2, max(0.80, 0.22 * b_lin))
     by_k2: dict[int, tuple[float, float]] = {}
-    for pos, st, k in zip(
+    res_by_k2: dict[int, float] = {}
+    for pos, st, k, res_v in zip(
         positions[refined_mask].tolist(),
         strengths[refined_mask].tolist(),
         all_ks[refined_mask].astype(np.int64).tolist(),
+        all_res[refined_mask].tolist(),
         strict=True,
     ):
         if k not in by_k2 or st > by_k2[k][1]:
             by_k2[k] = (pos, st)
+            res_by_k2[k] = float(res_v)
 
     if len(by_k2) < 12:
         return None
 
     # Keep the longest contiguous/dense tick run (splits off stray noise far from the ruler body!)
+    # Bridge glare gaps up to 15 mm when ticks on both sides match the fitted lattice <= 1.2 px.
     k_keys_all = sorted(by_k2.keys())
     runs: list[list[int]] = [[k_keys_all[0]]]
     for k in k_keys_all[1:]:
-        if k - runs[-1][-1] <= 8:
+        prev_k = runs[-1][-1]
+        gap = k - prev_k
+        both_tight = res_by_k2[prev_k] <= 1.2 and res_by_k2[k] <= 1.2
+        if gap <= 8 or (gap <= 15 and both_tight):
             runs[-1].append(k)
         else:
             runs.append([k])
@@ -1033,6 +1040,69 @@ def _select_metric_ruler_candidate(
 # ---------------------------------------------------------------------------
 # Public API: Generic Automatic Ruler Calibration & Fallbacks
 # ---------------------------------------------------------------------------
+def _rescale_ruler_result(
+    res: RulerCalibrationResult,
+    inv_scale: float,
+    orig_w: int,
+    orig_h: int,
+) -> RulerCalibrationResult:
+    """Scale pixel-space coordinates and px/mm values from a downscaled image back to original."""
+    max_x = float(orig_w - 1)
+    max_y = float(orig_h - 1)
+
+    def _pt(p: tuple[float, float]) -> tuple[float, float]:
+        return (
+            round(float(np.clip(p[0] * inv_scale, 0.0, max_x)), 2),
+            round(float(np.clip(p[1] * inv_scale, 0.0, max_y)), 2),
+        )
+
+    def _axis(m: AxisMeasurement | None) -> AxisMeasurement | None:
+        if m is None:
+            return None
+        return m.model_copy(update={"pixels": round(m.pixels * inv_scale, 2)})
+
+    scaled_ticks = [
+        tk.model_copy(
+            update={
+                "position_along_edge_px": round(tk.position_along_edge_px * inv_scale, 2),
+                "x_px": round(float(np.clip(tk.x_px * inv_scale, 0.0, max_x)), 2),
+                "y_px": round(float(np.clip(tk.y_px * inv_scale, 0.0, max_y)), 2),
+                "length_px": round(tk.length_px * inv_scale, 2),
+                "residual_px": round(tk.residual_px * inv_scale, 3),
+            }
+        )
+        for tk in res.ticks
+    ]
+    diag = dict(res.diagnostics)
+    if "med_tick_len_px" in diag and isinstance(diag["med_tick_len_px"], (int, float)):
+        diag["med_tick_len_px"] = round(float(diag["med_tick_len_px"]) * inv_scale, 2)
+    if "depth_start_px" in diag and isinstance(diag["depth_start_px"], (int, float)):
+        diag["depth_start_px"] = round(float(diag["depth_start_px"]) * inv_scale, 2)
+    diag["downscale_factor"] = round(1.0 / inv_scale, 4)
+
+    return res.model_copy(
+        update={
+            "pixels_per_mm": round(res.pixels_per_mm * inv_scale, 4)
+            if res.pixels_per_mm is not None
+            else None,
+            "pixels_per_mm_uncertainty": round(res.pixels_per_mm_uncertainty * inv_scale, 4)
+            if res.pixels_per_mm_uncertainty is not None
+            else None,
+            "ruler_box_px": [_pt(p) for p in res.ruler_box_px],
+            "measurement_edge_px": [_pt(p) for p in res.measurement_edge_px],
+            "strip_quad_px": [_pt(p) for p in res.strip_quad_px],
+            "calibration_span_px": [_pt(p) for p in res.calibration_span_px],
+            "ticks": scaled_ticks,
+            "tick_residual_rmse_px": round(res.tick_residual_rmse_px * inv_scale, 3)
+            if res.tick_residual_rmse_px is not None
+            else None,
+            "parallel_measurement": _axis(res.parallel_measurement),
+            "perpendicular_measurement": _axis(res.perpendicular_measurement),
+            "diagnostics": diag,
+        }
+    )
+
+
 def detect_ruler_and_measure_strip(
     ruler_rgb: np.ndarray,
     *,
@@ -1044,7 +1114,21 @@ def detect_ruler_and_measure_strip(
     Handles horizontal, vertical, and tilted rulers (transparent plastic or opaque).
     Never fabricates calibration when no reliable periodic millimeter tick comb exists.
     """
-    arr = _validate_rgb(ruler_rgb)
+    orig_arr = _validate_rgb(ruler_rgb)
+    orig_h, orig_w = orig_arr.shape[:2]
+    max_side = max(orig_h, orig_w)
+    if max_side > 1600:
+        scale = 1600.0 / float(max_side)
+        work_w = max(1, round(orig_w * scale))
+        work_h = max(1, round(orig_h * scale))
+        work_arr = cv2.resize(orig_arr, (work_w, work_h), interpolation=cv2.INTER_AREA)
+        scaled_res = detect_ruler_and_measure_strip(
+            work_arr,
+            front_pockets=front_pockets,
+            front_strip_aspect=front_strip_aspect,
+        )
+        return _rescale_ruler_result(scaled_res, 1.0 / scale, orig_w, orig_h)
+    arr = orig_arr
     gray = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY)
 
     # 1. Discover rotation-invariant candidate ruler edges across full image (ruler-first!)
@@ -1239,14 +1323,38 @@ def detect_ruler_and_measure_strip(
 
     if strip_quad.found and status == "calibrated_single_axis":
         sc_arr = np.asarray(strip_quad.corners_tl_tr_br_bl, dtype=np.float64)
+        tl_q, tr_q, br_q, bl_q = sc_arr[0], sc_arr[1], sc_arr[2], sc_arr[3]
+        top_vec = tr_q - tl_q
+        bot_vec = br_q - bl_q
+        left_vec = bl_q - tl_q
+        right_vec = br_q - tr_q
+        top_w = float(np.hypot(top_vec[0], top_vec[1]))
+        bot_w = float(np.hypot(bot_vec[0], bot_vec[1]))
+        left_h = float(np.hypot(left_vec[0], left_vec[1]))
+        right_h = float(np.hypot(right_vec[0], right_vec[1]))
+        edge_w = max(1.0, 0.5 * (top_w + bot_w))
+        edge_h = max(1.0, 0.5 * (left_h + right_h))
+        w_dir = 0.5 * (top_vec / max(1e-6, top_w) + bot_vec / max(1e-6, bot_w))
+        h_dir = 0.5 * (left_vec / max(1e-6, left_h) + right_vec / max(1e-6, right_h))
+        align_w = abs(float(w_dir[0] * tx + w_dir[1] * ty)) / max(
+            1e-6, float(np.hypot(w_dir[0], w_dir[1]))
+        )
+        align_h = abs(float(h_dir[0] * tx + h_dir[1] * ty)) / max(
+            1e-6, float(np.hypot(h_dir[0], h_dir[1]))
+        )
+        if align_w >= align_h:
+            span_par_px = edge_w
+            span_perp_px = edge_h
+            par_edges = [(tl_q, tr_q), (bl_q, br_q)]
+        else:
+            span_par_px = edge_h
+            span_perp_px = edge_w
+            par_edges = [(tl_q, bl_q), (tr_q, br_q)]
+
         rel_x = sc_arr[:, 0] - best_eval["p_start"][0]
         rel_y = sc_arr[:, 1] - best_eval["p_start"][1]
         t_proj = rel_x * tx + rel_y * ty
-        n_proj = rel_x * nx + rel_y * ny
         t_min, t_max = float(t_proj.min()), float(t_proj.max())
-        n_min, n_max = float(n_proj.min()), float(n_proj.max())
-        span_par_px = max(1.0, t_max - t_min)
-        span_perp_px = max(1.0, n_max - n_min)
 
         s_mid = 0.5 * (t_min + t_max)
         k_at_mid = (s_mid - float(fit["c0"])) / max(1e-3, px_per_mm)
@@ -1260,15 +1368,16 @@ def detect_ruler_and_measure_strip(
         edge_loc_unc_mm = 2.5 / local_px_per_mm
         par_unc_mm = math.hypot(par_mm * rel_scale_unc, edge_loc_unc_mm)
 
+        best_edge = min(
+            par_edges,
+            key=lambda ed: abs(
+                (0.5 * (ed[0][0] + ed[1][0]) - e0[0]) * nx
+                + (0.5 * (ed[0][1] + ed[1][1]) - e0[1]) * ny
+            ),
+        )
         cal_span_px = [
-            (
-                round(best_eval["p_start"][0] + t_min * tx + d0 * nx, 2),
-                round(best_eval["p_start"][1] + t_min * ty + d0 * ny, 2),
-            ),
-            (
-                round(best_eval["p_start"][0] + t_max * tx + d0 * nx, 2),
-                round(best_eval["p_start"][1] + t_max * ty + d0 * ny, 2),
-            ),
+            (round(float(best_edge[0][0]), 2), round(float(best_edge[0][1]), 2)),
+            (round(float(best_edge[1][0]), 2), round(float(best_edge[1][1]), 2)),
         ]
 
         if front_strip_aspect is not None and front_strip_aspect > 0.0:
@@ -1314,8 +1423,17 @@ def detect_ruler_and_measure_strip(
             strip_w_mm, strip_w_unc = round(perp_mm, 2), round(perp_unc_mm, 2)
 
         if front_pockets:
+            w_for_front, h_for_front = strip_w_mm, strip_h_mm
+            if front_strip_aspect is not None and front_strip_aspect > 0.0:
+                front_is_landscape = front_strip_aspect >= 1.0
+                ruler_is_landscape = w_for_front >= h_for_front
+                if (
+                    front_is_landscape != ruler_is_landscape
+                    and abs(front_strip_aspect - 1.0) > 0.05
+                ):
+                    w_for_front, h_for_front = h_for_front, w_for_front
             pocket_meas = _extract_pocket_measurements(
-                front_pockets, strip_w_mm, strip_h_mm, math.hypot(rel_scale_unc, 0.03)
+                front_pockets, w_for_front, h_for_front, math.hypot(rel_scale_unc, 0.03)
             )
 
     return RulerCalibrationResult(
@@ -1517,11 +1635,11 @@ def render_ruler_calibration_overlay(
         p1 = (round(result.measurement_edge_px[1][0]), round(result.measurement_edge_px[1][1]))
         cv2.line(canvas, p0, p1, (74, 222, 128), 2, cv2.LINE_AA)
 
-    # 4. Color-coded ticks: major 10mm = red, medium 5mm = amber, minor 1mm = cyan
+    # 4. Color-coded ticks: major 10mm = red, medium 5mm = amber, minor 1mm = soft mint/white
     tick_colors: dict[TickKind, tuple[int, int, int]] = {
         "major_10mm": (239, 68, 68),
         "medium_5mm": (245, 158, 11),
-        "minor_1mm": (56, 189, 248),
+        "minor_1mm": (220, 252, 231),
     }
     tick_radii: dict[TickKind, int] = {
         "major_10mm": 5,
@@ -1533,7 +1651,7 @@ def render_ruler_calibration_overlay(
         if 0 <= cx < w and 0 <= cy < h:
             cv2.circle(canvas, (cx, cy), tick_radii[tk.kind], tick_colors[tk.kind], -1, cv2.LINE_AA)
 
-    # 5. Calibration span bracket (magenta)
+    # 5. Calibration span bracket (pink/magenta) + centered "{mm:.1f} mm" pill badge
     if len(result.calibration_span_px) == 2:
         c0 = (round(result.calibration_span_px[0][0]), round(result.calibration_span_px[0][1]))
         c1 = (round(result.calibration_span_px[1][0]), round(result.calibration_span_px[1][1]))
@@ -1541,7 +1659,38 @@ def render_ruler_calibration_overlay(
         cv2.circle(canvas, c0, 7, (236, 72, 153), -1, cv2.LINE_AA)
         cv2.circle(canvas, c1, 7, (236, 72, 153), -1, cv2.LINE_AA)
 
-    # 6. Top HUD banner
+        span_mm = (
+            result.parallel_measurement.mm
+            if result.parallel_measurement is not None
+            else result.strip_width_mm
+        )
+        if span_mm is not None:
+            pill_text = f"{span_mm:.1f} mm"
+            p_font = cv2.FONT_HERSHEY_SIMPLEX
+            p_scale = float(np.clip(w / 1400.0, 0.45, 0.72))
+            p_thick = 2 if p_scale >= 0.55 else 1
+            (tw, th), baseline = cv2.getTextSize(pill_text, p_font, p_scale, p_thick)
+            pad_x, pad_y = 10, 6
+            bw = tw + 2 * pad_x
+            bh = th + baseline + 2 * pad_y
+            mx = (c0[0] + c1[0]) // 2
+            my = (c0[1] + c1[1]) // 2
+            bx0 = int(np.clip(mx - bw // 2, 4, max(4, w - bw - 4)))
+            by0 = int(np.clip(my - bh // 2, 4, max(4, h - bh - 4)))
+            cv2.rectangle(canvas, (bx0, by0), (bx0 + bw, by0 + bh), (18, 22, 30), -1)
+            cv2.rectangle(canvas, (bx0, by0), (bx0 + bw, by0 + bh), (236, 72, 153), 2, cv2.LINE_AA)
+            cv2.putText(
+                canvas,
+                pill_text,
+                (bx0 + pad_x, by0 + pad_y + th),
+                p_font,
+                p_scale,
+                (248, 250, 252),
+                p_thick,
+                cv2.LINE_AA,
+            )
+
+    # 6. Top HUD banner (plain English, fixed hud_h=112, dynamically scaled so text never clips)
     hud_h = 112
     out = np.zeros((h + hud_h, w, 3), dtype=np.uint8)
     out[:hud_h, :, :] = (18, 22, 30)
@@ -1550,39 +1699,37 @@ def render_ruler_calibration_overlay(
     status_col = (34, 197, 94) if result.status == "calibrated_single_axis" else (239, 68, 68)
     cv2.rectangle(out, (0, 0), (w, 8), status_col, -1)
 
-    scale_str = (
-        f"{result.pixels_per_mm:.3f} +/- {result.pixels_per_mm_uncertainty:.3f} px/mm"
-        if result.pixels_per_mm is not None and result.pixels_per_mm_uncertainty is not None
-        else "N/A"
+    prefix = (
+        "Ruler scale measured"
+        if result.status == "calibrated_single_axis"
+        else "Ruler check needed"
     )
-    dim_str = (
-        f"W={result.strip_width_mm:.1f}+/-{result.strip_width_uncertainty_mm:.1f}mm | "
-        f"H={result.strip_height_mm:.1f}+/-{result.strip_height_uncertainty_mm:.1f}mm"
-        if result.strip_width_mm is not None and result.strip_height_mm is not None
-        else "Strip dimensions unavailable"
+    if result.strip_width_mm is not None and result.strip_height_mm is not None:
+        line1 = (
+            f"{prefix} | Width: {result.strip_width_mm:.1f} mm | "
+            f"Height: {result.strip_height_mm:.1f} mm"
+        )
+    else:
+        line1 = f"{prefix} | Strip dimensions unavailable"
+    line2 = (
+        f"Cyan = strip edge | Green = ruler marks ({result.tick_count}) | Pink = measured width"
     )
-    par_str = (
-        f"Direct({result.ruler_orientation}): {result.parallel_measurement.mm:.1f}+/-{result.parallel_measurement.uncertainty_mm:.1f}mm"
-        if result.parallel_measurement is not None
-        else "No direct span"
-    )
-    line1 = (
-        f"RULER CALIBRATION: {result.status.upper()} | conf={result.confidence:.2f} | {scale_str}"
-    )
-    line2 = f"{par_str} | {dim_str} | ticks={result.tick_count} (maj={result.major_tick_count}, med={result.medium_tick_count})"
-    line3 = (
-        f"RMSE={result.tick_residual_rmse_px or 0.0:.2f}px | "
-        f"persp_drift={result.perspective_span_drift_pct or 0.0:.2f}% | "
-        f"hier_ratio={result.hierarchy_modulation_ratio or 1.0:.2f} | "
-        "Red=10mm Amber=5mm Cyan=1mm Pink=Span (Single-axis; human confirm req.)"
+
+    max_text_w = max(80, w - 28)
+
+    def _fit_scale(text: str, base_scale: float, thickness: int) -> float:
+        s = float(np.clip(base_scale * min(1.15, max(0.55, w / 900.0)), 0.30, 0.72))
+        tw, _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, s, thickness)[0]
+        if tw > max_text_w and tw > 0:
+            s = max(0.28, s * (max_text_w / float(tw)))
+        return s
+
+    s1 = _fit_scale(line1, 0.62, 2)
+    s2 = _fit_scale(line2, 0.48, 1)
+    cv2.putText(
+        out, line1, (14, 48), cv2.FONT_HERSHEY_SIMPLEX, s1, (248, 250, 252), 2, cv2.LINE_AA
     )
     cv2.putText(
-        out, line1, (14, 34), cv2.FONT_HERSHEY_SIMPLEX, 0.56, (248, 250, 252), 2, cv2.LINE_AA
-    )
-    cv2.putText(
-        out, line2, (14, 64), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (203, 213, 225), 1, cv2.LINE_AA
-    )
-    cv2.putText(
-        out, line3, (14, 92), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (148, 163, 184), 1, cv2.LINE_AA
+        out, line2, (14, 86), cv2.FONT_HERSHEY_SIMPLEX, s2, (203, 213, 225), 1, cv2.LINE_AA
     )
     return out

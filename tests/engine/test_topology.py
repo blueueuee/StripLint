@@ -206,3 +206,23 @@ class TestStratifiedSampling:
         # Sum of Horvitz-Thompson weights equals exact full population size (274)
         total_weight = sum(se.weight for se in sampled)
         assert total_weight == pytest.approx(float(len(events)))
+
+
+class TestBoundedEnumerationFairness:
+    def test_enumerate_connected_events_max_events_samples_symmetrically_across_cells(self) -> None:
+        geom = build_grid_geometry(rows=3, cols=5)
+        all_cell_ids = {c.cell_id for c in geom.cells}
+        events = enumerate_connected_events(geom, max_events=60)
+        assert 0 < len(events) <= 60
+        assert len({e.outgoing_cells for e in events}) == len(events)
+
+        outgoing_seen = {cid for e in events for cid in e.outgoing_cells}
+        stock_seen = {cid for e in events for comp in e.stock_components for cid in comp}
+        assert outgoing_seen == all_cell_ids
+        assert stock_seen == all_cell_ids
+
+        # First cell must not dominate 100% of events as in uncapped-per-start DFS
+        first_cid = geom.cells[0].cell_id
+        first_count = sum(1 for e in events if first_cid in e.outgoing_cells)
+        assert first_count < len(events) * 0.5
+

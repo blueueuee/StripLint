@@ -567,7 +567,17 @@ def detect_strip_quad(rgb: np.ndarray) -> StripQuadProposal:
        and scores candidates by normal Sobel edge support, outer-perimeter background
        contamination, interior fill, and border-contact flags (never largest-area bias!).
     """
-    arr = _validate_rgb_array(rgb)
+    orig_arr = _validate_rgb_array(rgb)
+    orig_h, orig_w = orig_arr.shape[:2]
+    max_side = max(orig_h, orig_w)
+    if max_side > 1600:
+        scale = 1600.0 / float(max_side)
+        work_w = max(1, round(orig_w * scale))
+        work_h = max(1, round(orig_h * scale))
+        arr = cv2.resize(orig_arr, (work_w, work_h), interpolation=cv2.INTER_AREA)
+    else:
+        scale = 1.0
+        arr = orig_arr
     h, w = arr.shape[:2]
     lab = cv2.cvtColor(arr, cv2.COLOR_RGB2LAB).astype(np.float32)
     gray = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY)
@@ -770,15 +780,15 @@ def detect_strip_quad(rgb: np.ndarray) -> StripQuadProposal:
     if best_entry is None:
         corners = [
             (0.0, 0.0),
-            (float(w - 1), 0.0),
-            (float(w - 1), float(h - 1)),
-            (0.0, float(h - 1)),
+            (float(orig_w - 1), 0.0),
+            (float(orig_w - 1), float(orig_h - 1)),
+            (0.0, float(orig_h - 1)),
         ]
         return StripQuadProposal(
             found=False,
             corners_tl_tr_br_bl=corners,
-            bbox_xywh=(0, 0, w, h),
-            mask=np.ones((h, w), dtype=np.uint8) * 255,
+            bbox_xywh=(0, 0, orig_w, orig_h),
+            mask=np.ones((orig_h, orig_w), dtype=np.uint8) * 255,
             boundary_source="fallback_full_frame",
             physical_outline_px=corners,
             touches_image_border=True,
@@ -798,9 +808,31 @@ def detect_strip_quad(rgb: np.ndarray) -> StripQuadProposal:
     if len(physical_outline) < 4:
         physical_outline = [(round(px, 2), round(py, 2)) for px, py in corners]
 
+    if scale < 1.0:
+        inv_scale = 1.0 / scale
+        max_x = float(orig_w - 1)
+        max_y = float(orig_h - 1)
+        corners = [
+            (
+                round(float(np.clip(px * inv_scale, 0.0, max_x)), 2),
+                round(float(np.clip(py * inv_scale, 0.0, max_y)), 2),
+            )
+            for px, py in corners
+        ]
+        physical_outline = [
+            (
+                round(float(np.clip(px * inv_scale, 0.0, max_x)), 2),
+                round(float(np.clip(py * inv_scale, 0.0, max_y)), 2),
+            )
+            for px, py in physical_outline
+        ]
+        contact_edges = _border_contact_info(
+            corners, orig_w, orig_h, tol_px=max(3.0, 3.0 * inv_scale)
+        )
+
     # Mask fills the tight fitted physical quad (already glare-free!) so dark-ink / dim-shadow
     # notches on the strip surface never mask out genuine interior blister pockets.
-    mask = np.zeros((h, w), dtype=np.uint8)
+    mask = np.zeros((orig_h, orig_w), dtype=np.uint8)
     cv2.fillConvexPoly(mask, np.round(np.asarray(corners)).astype(np.int32), 255)
     x, y, bw, bh = cv2.boundingRect(np.round(np.asarray(corners)).astype(np.int32))
 
@@ -842,7 +874,7 @@ class _RawCandidate:
     aspect: float
     circularity: float
     rect_fill: float
-    cue: Literal["smooth", "dome"]
+    cue: Literal["smooth", "dome", "chroma"]
     quality: float
     contour_rect_px: list[tuple[float, float]]
 
@@ -908,14 +940,24 @@ def _sample_ellipse_contour_norm(
 def _extract_candidates_from_mask(
     binary_mask: np.ndarray,
     rect_area: float,
-    cue: Literal["smooth", "dome"],
+    cue: Literal["smooth", "dome", "chroma"],
     *,
     min_dim_px: float,
+    expected_single_area: float | None = None,
 ) -> list[_RawCandidate]:
     """Extract actual cavity contours from a binary mask, splitting pinched merged blobs via EDT."""
     h, w = binary_mask.shape[:2]
     out: list[_RawCandidate] = []
     contours, _ = cv2.findContours(binary_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+    if expected_single_area is None:
+        valid_areas = [
+            a
+            for a in (float(cv2.contourArea(c)) for c in contours)
+            if 0.005 * rect_area <= a <= 0.45 * rect_area
+        ]
+        if len(valid_areas) >= 3:
+            expected_single_area = float(np.median(valid_areas))
 
     for cnt in contours:
         area = float(cv2.contourArea(cnt))
@@ -925,8 +967,23 @@ def _extract_candidates_from_mask(
         sub_contours = [cnt]
         hull_a = max(1e-6, float(cv2.contourArea(cv2.convexHull(cnt))))
         raw_sol = area / hull_a
+        (_, _), (mr_w, mr_h), _ = cv2.minAreaRect(cnt)
+        cnt_aspect = (
+            max(mr_w, mr_h) / max(1e-6, min(mr_w, mr_h)) if min(mr_w, mr_h) > 1e-6 else 1.0
+        )
+        split_for_area = (
+            expected_single_area is not None
+            and area > 1.65 * expected_single_area
+            and raw_sol < 0.88
+        )
+        split_for_aspect = cnt_aspect > 1.9 and raw_sol < 0.90
         x, y, bw, bh = cv2.boundingRect(cnt)
-        if (raw_sol < 0.80 and area > 0.04 * rect_area) or area > 0.18 * rect_area:
+        if (
+            (raw_sol < 0.80 and area > 0.04 * rect_area)
+            or area > 0.18 * rect_area
+            or split_for_area
+            or split_for_aspect
+        ):
             roi = np.zeros((bh + 2, bw + 2), dtype=np.uint8)
             shifted = cnt - np.array([[[x - 1, y - 1]]], dtype=cnt.dtype)
             cv2.drawContours(roi, [shifted], -1, 255, thickness=cv2.FILLED)
@@ -937,7 +994,7 @@ def _extract_candidates_from_mask(
                 dil = cv2.dilate(
                     dist, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (peak_k, peak_k))
                 )
-                peaks = (dist >= 0.65 * dmax) & (dist == dil) & (roi > 0)
+                peaks = (dist >= 0.55 * dmax) & (dist == dil) & (roi > 0)
                 n_lbl, markers = cv2.connectedComponents(peaks.astype(np.uint8))
                 if n_lbl - 1 >= 2:
                     roi_bgr = cv2.cvtColor(roi, cv2.COLOR_GRAY2BGR)
@@ -1090,11 +1147,20 @@ def _propose_lattice_gaps(
     rw: int,
     rh: int,
 ) -> tuple[list[PocketProposal], dict[str, Any]]:
-    """Propose missing slots ONLY when high-confidence detections strongly fit a 2D regular lattice."""
-    high_conf = [p for p in proposals if p.confidence >= 0.65]
+    """Propose missing slots ONLY when confident detections strongly fit a 2D regular lattice."""
+    high_conf = [p for p in proposals if p.confidence >= 0.52]
+    fallback_used = False
+    if len(high_conf) < 6 and proposals:
+        area_proxies = [p.rx_norm * p.ry_norm for p in proposals]
+        med_area_proxy = float(np.median(area_proxies))
+        non_oversized = [p for p in proposals if p.rx_norm * p.ry_norm <= 1.8 * med_area_proxy]
+        if len(non_oversized) > len(high_conf):
+            high_conf = non_oversized
+            fallback_used = True
     diag: dict[str, Any] = {
         "evaluated": False,
         "high_conf_count": len(high_conf),
+        "fallback_non_oversized_used": fallback_used,
         "regular_lattice_detected": False,
         "lattice_shape": None,
         "occupancy": 0.0,
@@ -1155,7 +1221,14 @@ def _propose_lattice_gaps(
     diag["fit_ratio"] = round(fit_ratio, 4)
     diag["occupancy"] = round(occupancy, 4)
 
-    if fit_ratio < 0.90 or occupancy < 0.75:
+    tight_partial_ok = (
+        high_matched >= 6
+        and fit_ratio >= 0.85
+        and occupancy >= 0.55
+        and max(row_cv, col_cv) <= 0.15
+    )
+    standard_ok = fit_ratio >= 0.90 and occupancy >= 0.75
+    if not (tight_partial_ok or standard_ok):
         return [], diag
 
     diag["regular_lattice_detected"] = True
@@ -1723,7 +1796,7 @@ def detect_pocket_proposals(
     g_vals = grad_rim[valid_mask > 0]
     cue1_candidates: list[_RawCandidate] = []
     if e_vals.size > 0 and l_vals.size > 0 and g_vals.size > 0:
-        l_floor = float(np.percentile(l_vals, 35.0))
+        l_floor = float(np.percentile(l_vals, 20.0))
         rim_ceil = float(np.percentile(g_vals, 80.0))
         open_k = max(7, round(min_dim * 0.022) | 1)
         heal_k = max(7, min(15, round(min_dim * 0.020) | 1))
@@ -1736,7 +1809,7 @@ def detect_pocket_proposals(
         otsu_e_u8, _ = cv2.threshold(e_u8, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
         otsu_e = (float(otsu_e_u8) / 255.0) * e_max
         e_thr = min(
-            float(np.percentile(e_vals, 42.0)), max(otsu_e, float(np.percentile(e_vals, 15.0)))
+            float(np.percentile(e_vals, 55.0)), max(otsu_e, float(np.percentile(e_vals, 15.0)))
         )
         m = (
             (energy <= e_thr) & (grad_rim <= rim_ceil) & (l_smooth >= l_floor) & (valid_mask > 0)
@@ -1751,17 +1824,33 @@ def detect_pocket_proposals(
     # --- Cue 2: CLAHE local bright-dome / dark-rim & chroma-contrast segmentation ---
     clahe = cv2.createCLAHE(clipLimit=2.2, tileGridSize=(6, 6))
     l_clahe = clahe.apply(l_smooth).astype(np.float32)
-    bg_k = max(31, round(min_dim * 0.18) | 1)
+    bg_k = max(41, round(min_dim * 0.28) | 1)
     l_local_bg = cv2.GaussianBlur(l_clahe, (bg_k, bg_k), 0)
     dome_resp = l_clahe - l_local_bg
 
-    s_med = float(np.median(rect_hsv[:, :, 1][valid_mask > 0]))
-    if s_med > 90.0:
-        s_smooth = cv2.GaussianBlur(rect_hsv[:, :, 1].astype(np.float32), (med_k, med_k), 0)
-        s_bg = cv2.GaussianBlur(s_smooth, (bg_k, bg_k), 0)
-        dome_resp = dome_resp + 0.55 * (s_bg - s_smooth)
+    valid_bool = valid_mask > 0
+    l_p95 = float(np.percentile(l_chan[valid_bool], 95.0)) if np.any(valid_bool) else 255.0
+    glare_mask = (l_chan > l_p95) & (rect_hsv[:, :, 1] < 35) & valid_bool
+    cue2_stats_mask = valid_bool & (~glare_mask)
+    if int(np.count_nonzero(cue2_stats_mask)) < max(
+        16, round(0.10 * float(np.count_nonzero(valid_bool)))
+    ):
+        cue2_stats_mask = valid_bool
 
-    d_vals = dome_resp[valid_mask > 0]
+    s_chan_f = rect_hsv[:, :, 1].astype(np.float32)
+    s_med = float(np.median(s_chan_f[cue2_stats_mask])) if np.any(cue2_stats_mask) else 0.0
+    if s_med > 90.0:
+        s_clean = s_chan_f.copy()
+        if np.any(glare_mask):
+            s_clean[glare_mask] = s_med
+        s_smooth = cv2.GaussianBlur(s_clean, (med_k, med_k), 0)
+        s_bg = cv2.GaussianBlur(s_smooth, (bg_k, bg_k), 0)
+        s_diff = s_bg - s_smooth
+        if np.any(glare_mask):
+            s_diff[glare_mask] = 0.0
+        dome_resp = dome_resp + 0.55 * s_diff
+
+    d_vals = dome_resp[cue2_stats_mask]
     cue2_candidates: list[_RawCandidate] = []
     if d_vals.size > 0:
         d_mean = float(np.mean(d_vals))
@@ -1781,7 +1870,47 @@ def detect_pocket_proposals(
             _extract_candidates_from_mask(dm, rect_area, "dome", min_dim_px=min_dim)
         )
 
-    all_raw = cue1_candidates + cue2_candidates
+    # --- Cue 3: LAB chroma/color-distance from median flat-web LAB color (specular-clamped) ---
+    cue3_candidates: list[_RawCandidate] = []
+    if np.any(cue2_stats_mask):
+        lab_f = rect_lab.astype(np.float32)
+        l_clamped = np.minimum(lab_f[:, :, 0], l_p95)
+        a_chan = lab_f[:, :, 1]
+        b_chan = lab_f[:, :, 2]
+        l_med_c = float(np.median(l_clamped[cue2_stats_mask]))
+        a_med = float(np.median(a_chan[cue2_stats_mask]))
+        b_med = float(np.median(b_chan[cue2_stats_mask]))
+        ab_dist = np.sqrt((a_chan - a_med) ** 2 + (b_chan - b_med) ** 2)
+        lab_dist = np.sqrt(
+            0.25 * (l_clamped - l_med_c) ** 2 + (a_chan - a_med) ** 2 + (b_chan - b_med) ** 2
+        )
+        ab_vals = ab_dist[cue2_stats_mask]
+        ab_p90 = float(np.percentile(ab_vals, 90.0))
+        ab_med = float(np.median(ab_vals))
+        if ab_p90 >= 10.0 and (ab_p90 - ab_med) >= 5.0:
+            ld_smooth = cv2.GaussianBlur(lab_dist, (med_k, med_k), 0)
+            ld_svals = ld_smooth[cue2_stats_mask]
+            ld_mean = float(np.mean(ld_svals))
+            ld_std = max(1e-3, float(np.std(ld_svals)))
+            ld_thr = max(ld_mean + 0.55 * ld_std, float(np.percentile(ld_svals, 68.0)))
+            open_k3 = max(7, round(min_dim * 0.020) | 1)
+            heal_k3 = max(7, min(15, round(min_dim * 0.020) | 1))
+            se_open3 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (open_k3, open_k3))
+            se_heal3 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (heal_k3, heal_k3))
+            cm = (
+                (ld_smooth >= ld_thr)
+                & (ab_dist >= max(6.0, ab_med + 0.5 * (ab_p90 - ab_med)))
+                & (~glare_mask)
+                & valid_bool
+            ).astype(np.uint8) * 255
+            cm = cv2.morphologyEx(cm, cv2.MORPH_CLOSE, se_heal3)
+            cm = cv2.morphologyEx(cm, cv2.MORPH_OPEN, se_open3)
+            cm = cv2.bitwise_and(cm, valid_mask)
+            cue3_candidates.extend(
+                _extract_candidates_from_mask(cm, rect_area, "chroma", min_dim_px=min_dim)
+            )
+
+    all_raw = cue1_candidates + cue2_candidates + cue3_candidates
     if not all_raw:
         return PocketDetectionResult(
             strip_quad=quad,
@@ -1791,6 +1920,7 @@ def detect_pocket_proposals(
             diagnostics={
                 "cue1_raw_count": 0,
                 "cue2_raw_count": 0,
+                "cue3_raw_count": 0,
                 "rib_or_noise_rejected": 0,
                 "lattice_gap": {"evaluated": False},
             },
@@ -1871,6 +2001,16 @@ def detect_pocket_proposals(
             cl,
             key=lambda k: (abs(k.area - med_area) / max(1.0, med_area)) - 0.35 * k.quality,
         )
+        # Standalone Cue 3 (chroma) clusters not corroborated by Cue 1 or Cue 2 must be compact
+        # and close to median pocket area so flat-web glare never spawns phantom pockets.
+        if cues_seen == {"chroma"} and (
+            rep.solidity < 0.82 or not (0.55 * med_area <= rep.area <= 1.6 * med_area)
+        ):
+            rejected_count += 1
+            rejected_reasons["chroma_uncorroborated"] = (
+                rejected_reasons.get("chroma_uncorroborated", 0) + 1
+            )
+            continue
         cx = rep.cx
         cy = rep.cy
         rx = rep.rx
@@ -1953,6 +2093,7 @@ def detect_pocket_proposals(
     diagnostics: dict[str, Any] = {
         "cue1_raw_count": len(cue1_candidates),
         "cue2_raw_count": len(cue2_candidates),
+        "cue3_raw_count": len(cue3_candidates),
         "kept_before_dedup": len(kept),
         "dedup_clusters": len(clusters),
         "median_minor_axis_px": round(med_minor, 2),
@@ -2531,6 +2672,227 @@ def build_clipped_voronoi_partition(
     for idx, poly in enumerate(cell_shps, start=1):
         cid = f"C{idx:02d}"
         cells.append(CellGeometry(cell_id=cid, polygon=_shapely_to_polygon2d(poly), label=cid))
+
+    rounded_shps = [_polygon2d_to_shapely(c.polygon) for c in cells]
+    seams: list[SeamPolyline] = []
+    for i in range(len(cells)):
+        for j in range(i + 1, len(cells)):
+            shared = rounded_shps[i].boundary.intersection(rounded_shps[j].boundary)
+            if shared.length >= min_shared_edge_len:
+                coords = _extract_longest_linestring(shared)
+                if len(coords) >= 2:
+                    cid_a, cid_b = cells[i].cell_id, cells[j].cell_id
+                    seams.append(
+                        SeamPolyline(
+                            seam_id=f"seam-{cid_a}-{cid_b}",
+                            cell_a=cid_a,
+                            cell_b=cid_b,
+                            points=[Point2D(x=round(px, 4), y=round(py, 4)) for px, py in coords],
+                            allowed=True,
+                            exposed_access=True,
+                            kerf_width=0.0,
+                            uncertainty_band=0.0,
+                        )
+                    )
+    return cells, seams
+
+
+def build_grid_or_voronoi_partition(
+    centers_xy: Sequence[tuple[float, float]],
+    outline_poly: Polygon2D,
+    *,
+    min_shared_edge_len: float = 2.0,
+) -> tuple[list[CellGeometry], list[SeamPolyline]]:
+    """Build crisp axis-aligned rectangular cells for complete regular lattices, else Voronoi."""
+    outline_shp = _polygon2d_to_shapely(outline_poly)
+    if not outline_shp.is_valid or not outline_shp.is_simple or outline_shp.area <= 1e-6:
+        raise CoordinateMappingError(
+            "outline_poly must be a valid, simple polygon with positive area"
+        )
+    if not centers_xy:
+        raise CoordinateMappingError("centers_xy must contain at least one center point")
+
+    clean_centers: list[tuple[float, float]] = []
+    for idx, pt in enumerate(centers_xy):
+        if len(pt) != 2 or not (math.isfinite(float(pt[0])) and math.isfinite(float(pt[1]))):
+            raise CoordinateMappingError(f"centers_xy[{idx}] must be a finite (x, y) pair")
+        cx, cy = float(pt[0]), float(pt[1])
+        if any(math.hypot(cx - ox, cy - oy) < 1e-4 for ox, oy in clean_centers):
+            raise CoordinateMappingError(f"Duplicate or coincident Voronoi seed near ({cx}, {cy})")
+        clean_centers.append((cx, cy))
+
+    if len(clean_centers) < 4:
+        return build_clipped_voronoi_partition(
+            clean_centers, outline_poly, min_shared_edge_len=min_shared_edge_len
+        )
+
+    nn_dists: list[float] = []
+    for i, (xi, yi) in enumerate(clean_centers):
+        d_min = min(
+            math.hypot(xi - xj, yi - yj) for j, (xj, yj) in enumerate(clean_centers) if j != i
+        )
+        nn_dists.append(d_min)
+    nn_med = float(np.median(nn_dists))
+    if nn_med <= 1e-4:
+        return build_clipped_voronoi_partition(
+            clean_centers, outline_poly, min_shared_edge_len=min_shared_edge_len
+        )
+
+    merge_tol = max(1e-3, 0.35 * nn_med)
+
+    def _cluster_groups(vals: list[float]) -> list[list[float]]:
+        ordered = sorted(vals)
+        groups: list[list[float]] = [[ordered[0]]]
+        for v in ordered[1:]:
+            if v - float(np.median(groups[-1])) <= merge_tol:
+                groups[-1].append(v)
+            else:
+                groups.append([v])
+        return groups
+
+    def _fit_orthogonal_grid(
+        row_meds_cand: list[float],
+        col_meds_cand: list[float],
+        *,
+        max_cv: float,
+        allow_outliers: bool,
+    ) -> tuple[list[float], list[float]] | None:
+        nr, nc = len(row_meds_cand), len(col_meds_cand)
+        if nr < 2 or nc < 2 or nr * nc < 4:
+            return None
+        if not allow_outliers and nr * nc != len(clean_centers):
+            return None
+
+        r_diffs = np.diff(row_meds_cand)
+        c_diffs = np.diff(col_meds_cand)
+        r_pitch = float(np.median(r_diffs))
+        c_pitch = float(np.median(c_diffs))
+        if r_pitch <= 1e-4 or c_pitch <= 1e-4:
+            return None
+
+        r_cv = float(np.std(r_diffs) / r_pitch) if len(r_diffs) > 1 else 0.0
+        c_cv = float(np.std(c_diffs) / c_pitch) if len(c_diffs) > 1 else 0.0
+        if r_cv > max_cv or c_cv > max_cv:
+            return None
+
+        snap_tol = 0.25 if allow_outliers else 0.22
+        node_best: dict[tuple[int, int], tuple[float, tuple[float, float]]] = {}
+        outliers: list[tuple[float, float]] = []
+        for cx, cy in clean_centers:
+            ri = min(range(nr), key=lambda i: abs(cy - row_meds_cand[i]))
+            ci = min(range(nc), key=lambda j: abs(cx - col_meds_cand[j]))
+            dy = abs(cy - row_meds_cand[ri])
+            dx = abs(cx - col_meds_cand[ci])
+            if dy > snap_tol * r_pitch or dx > snap_tol * c_pitch:
+                if not allow_outliers:
+                    return None
+                outliers.append((cx, cy))
+                continue
+            dist = math.hypot(dx, dy)
+            key = (ri, ci)
+            if key in node_best:
+                if not allow_outliers:
+                    return None
+                prev_dist, prev_pt = node_best[key]
+                if dist < prev_dist:
+                    outliers.append(prev_pt)
+                    node_best[key] = (dist, (cx, cy))
+                else:
+                    outliers.append((cx, cy))
+            else:
+                node_best[key] = (dist, (cx, cy))
+
+        if len(node_best) != nr * nc:
+            return None
+        if allow_outliers:
+            if not (1 <= len(outliers) <= 2):
+                return None
+            if len(node_best) < 0.80 * len(clean_centers):
+                return None
+            min_pitch = min(r_pitch, c_pitch)
+            for ox, oy in outliers:
+                min_node_dist = min(
+                    math.hypot(ox - col_meds_cand[ci], oy - row_meds_cand[ri])
+                    for ri in range(nr)
+                    for ci in range(nc)
+                )
+                if min_node_dist <= 0.30 * min_pitch:
+                    return None
+        return row_meds_cand, col_meds_cand
+
+    row_groups = _cluster_groups([p[1] for p in clean_centers])
+    col_groups = _cluster_groups([p[0] for p in clean_centers])
+    row_meds_raw = [float(np.median(g)) for g in row_groups]
+    col_meds_raw = [float(np.median(g)) for g in col_groups]
+
+    matched_grid = _fit_orthogonal_grid(
+        row_meds_raw, col_meds_raw, max_cv=0.22, allow_outliers=False
+    )
+    if matched_grid is None:
+        # Prune singleton outlier bins when main rows/cols each hold >= 3 members
+        pruned_row_groups = (
+            [g for g in row_groups if len(g) > 1]
+            if any(len(g) >= 3 for g in row_groups)
+            else row_groups
+        )
+        pruned_col_groups = (
+            [g for g in col_groups if len(g) > 1]
+            if any(len(g) >= 3 for g in col_groups)
+            else col_groups
+        )
+        cand_row_meds = [float(np.median(g)) for g in pruned_row_groups]
+        cand_col_meds = [float(np.median(g)) for g in pruned_col_groups]
+        matched_grid = _fit_orthogonal_grid(
+            cand_row_meds, cand_col_meds, max_cv=0.18, allow_outliers=True
+        )
+        if matched_grid is None and (
+            len(cand_row_meds) != len(row_meds_raw) or len(cand_col_meds) != len(col_meds_raw)
+        ):
+            matched_grid = _fit_orthogonal_grid(
+                row_meds_raw, col_meds_raw, max_cv=0.18, allow_outliers=True
+            )
+
+    if matched_grid is None:
+        return build_clipped_voronoi_partition(
+            clean_centers, outline_poly, min_shared_edge_len=min_shared_edge_len
+        )
+
+    row_meds, col_meds = matched_grid
+    n_rows, n_cols = len(row_meds), len(col_meds)
+
+    minx, miny, maxx, maxy = outline_shp.bounds
+    x_bounds = (
+        [minx] + [0.5 * (col_meds[j] + col_meds[j + 1]) for j in range(n_cols - 1)] + [maxx]
+    )
+    y_bounds = (
+        [miny] + [0.5 * (row_meds[i] + row_meds[i + 1]) for i in range(n_rows - 1)] + [maxy]
+    )
+
+    from shapely.geometry import box as shapely_box
+
+    cell_shps: list[tuple[int, int, ShapelyPolygon]] = []
+    for ri in range(n_rows):
+        for ci in range(n_cols):
+            rect = shapely_box(x_bounds[ci], y_bounds[ri], x_bounds[ci + 1], y_bounds[ri + 1])
+            inter = rect.intersection(outline_shp)
+            if inter.geom_type != "Polygon" or not inter.is_valid or inter.area <= 1e-6:
+                return build_clipped_voronoi_partition(
+                    clean_centers, outline_poly, min_shared_edge_len=min_shared_edge_len
+                )
+            cell_shps.append((ri, ci, inter))
+
+    cells: list[CellGeometry] = []
+    for idx, (ri, ci, poly) in enumerate(cell_shps, start=1):
+        cid = f"C{idx:02d}"
+        cells.append(
+            CellGeometry(
+                cell_id=cid,
+                row=ri,
+                col=ci,
+                polygon=_shapely_to_polygon2d(poly),
+                label=cid,
+            )
+        )
 
     rounded_shps = [_polygon2d_to_shapely(c.polygon) for c in cells]
     seams: list[SeamPolyline] = []

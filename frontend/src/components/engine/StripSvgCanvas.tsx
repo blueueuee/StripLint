@@ -1,6 +1,8 @@
 import { useMemo, useState } from "react";
 import type {
   ComponentStatus,
+  FieldOutcomeState,
+  FieldType,
   Instance,
   Point2D,
   SeamPolyline,
@@ -14,8 +16,22 @@ import {
   polygonBounds,
   resolveInstanceCells,
   sanitizeTranscribedText,
-  STATE_PLAIN_LABELS,
 } from "@/components/engine/engineHelpers";
+
+const CANONICAL_STATE_LABELS: Record<FieldOutcomeState, string> = {
+  PRESERVED: "PRESERVED",
+  MISSING: "MISSING",
+  UNKNOWN: "UNKNOWN",
+};
+
+function getUnknownReason(inst: Instance): string | null {
+  if (inst.review_state === "blocked_conflict") return "Conflict";
+  if (inst.observation_state === "unreadable") return "Unreadable";
+  if (inst.observation_state === "partial") return "Partial";
+  if (inst.review_state === "unreviewed") return "Unreviewed";
+  if (!inst.raw || !inst.raw.trim()) return "Blank";
+  return null;
+}
 
 export interface StockOverlayGroup {
   label: string;
@@ -50,6 +66,33 @@ export interface StripSvgCanvasProps {
   overlayOpacity?: number;
 }
 
+const FIELD_COLORS: Record<FieldType, { stroke: string; fill: string; fillSelected: string; text: string }> = {
+  NAME: {
+    stroke: "#60A5FA",
+    fill: "rgba(96, 165, 250, 0.16)",
+    fillSelected: "rgba(96, 165, 250, 0.30)",
+    text: "#BFDBFE",
+  },
+  STRENGTH: {
+    stroke: "#34D399",
+    fill: "rgba(52, 211, 153, 0.16)",
+    fillSelected: "rgba(52, 211, 153, 0.30)",
+    text: "#A7F3D0",
+  },
+  BATCH: {
+    stroke: "#A78BFA",
+    fill: "rgba(167, 139, 250, 0.16)",
+    fillSelected: "rgba(167, 139, 250, 0.30)",
+    text: "#DDD6FE",
+  },
+  EXPIRY: {
+    stroke: "#38BDF8",
+    fill: "rgba(56, 189, 248, 0.16)",
+    fillSelected: "rgba(56, 189, 248, 0.30)",
+    text: "#BAE6FD",
+  },
+};
+
 function pointsToAttr(points: readonly Point2D[]): string {
   return points.map((p) => `${p.x.toFixed(3)},${p.y.toFixed(3)}`).join(" ");
 }
@@ -75,7 +118,6 @@ export function StripSvgCanvas({
 
   const bounds = useMemo(() => geometryBounds(geometry), [geometry]);
 
-  // Dynamic coordinate-agnostic scale metrics derived purely from geometry extents and cell count
   const metrics = useMemo(() => {
     const cellCount = Math.max(1, geometry.cells.length);
     const avgCellSpan = Math.sqrt((bounds.width * bounds.height) / cellCount);
@@ -157,12 +199,12 @@ export function StripSvgCanvas({
 
   return (
     <div className="space-y-3">
-      <div className="rounded-xl border border-[#1E222B] bg-[#0B0C10] px-4 py-6 sm:px-8 sm:py-8">
+      <div className="rounded-xl border border-white/[0.06] bg-[#090A0D] px-4 py-6 sm:px-8 sm:py-8">
         <svg
           viewBox={viewBox}
           className="mx-auto block h-auto max-h-[380px] w-full select-none"
           role="img"
-          aria-label={`Interactive blister strip with ${geometry.cells.length} pockets`}
+          aria-label={`Interactive blister strip with ${geometry.cells.length} ${geometry.cells.length === 1 ? "pocket" : "pockets"}`}
         >
           <defs>
             <pattern
@@ -177,8 +219,8 @@ export function StripSvgCanvas({
                 y1="0"
                 x2="0"
                 y2={metrics.avgCellSpan * 0.22}
-                stroke="#8F98A6"
-                strokeWidth={metrics.strokeUnit * 0.85}
+                stroke="#F5A524"
+                strokeWidth={metrics.strokeUnit * 0.9}
                 strokeOpacity="0.45"
               />
             </pattern>
@@ -194,9 +236,9 @@ export function StripSvgCanvas({
                 y1="0"
                 x2="0"
                 y2={metrics.avgCellSpan * 0.26}
-                stroke="#1E222B"
+                stroke="#232732"
                 strokeWidth={metrics.strokeUnit * 1.1}
-                strokeOpacity="0.8"
+                strokeOpacity="0.85"
               />
             </pattern>
           </defs>
@@ -216,8 +258,8 @@ export function StripSvgCanvas({
           <g opacity={effectiveOverlayOpacity}>
             <polygon
               points={pointsToAttr(geometry.oriented_outline.points)}
-              fill={sourceImageUrl && showSourceImage ? "rgba(9,10,13,0.22)" : "#101217"}
-              stroke="#2C323E"
+              fill={sourceImageUrl && showSourceImage ? "rgba(9,10,13,0.28)" : "#0F1014"}
+              stroke="#2A2E3A"
               strokeWidth={metrics.strokeUnit * 1.3}
             />
 
@@ -230,73 +272,73 @@ export function StripSvgCanvas({
               const stockGrp = stockGroupByCell.get(cell.cell_id);
               const heat = cellFailureMap?.[cell.cell_id];
 
-              let fill = "#12151C";
-              let stroke = "#232833";
+              let fill = "#13151B";
+              let stroke = "#2A2E3A";
               let strokeWidth = metrics.strokeUnit * 1.05;
               let strokeDasharray: string | undefined;
               let roleTag: string | null = null;
-              let roleTagColor = "#A5AEBC";
+              let roleTagColor = "#949BA8";
 
               if (isDispensed) {
                 fill = "url(#striplint-hatch-dispensed)";
-                stroke = "#1E222B";
+                stroke = "#1F232C";
                 roleTag = "Used";
-                roleTagColor = "#788190";
+                roleTagColor = "#7C8494";
               } else if (isOutgoing) {
                 const outStatus = eventHighlight?.outgoingStatus;
                 if (outStatus === "FAILED_MISSING") {
-                  fill = "rgba(217, 56, 58, 0.16)";
-                  stroke = "#D9383A";
-                  roleTag = "Cut, Missing";
-                  roleTagColor = "#F28B8D";
+                  fill = "rgba(229, 72, 77, 0.16)";
+                  stroke = "#E5484D";
+                  roleTag = "Cut, MISSING";
+                  roleTagColor = "#FF6369";
                 } else if (outStatus === "UNRESOLVED_UNKNOWN") {
-                  fill = "rgba(143, 152, 166, 0.16)";
-                  stroke = "#C8CFD8";
+                  fill = "rgba(245, 165, 36, 0.13)";
+                  stroke = "#F5A524";
                   strokeDasharray = `${metrics.strokeUnit * 3} ${metrics.strokeUnit * 2}`;
-                  roleTag = "Cut, Unreadable";
-                  roleTagColor = "#C8CFD8";
+                  roleTag = "Cut, UNKNOWN";
+                  roleTagColor = "#F5A524";
                 } else {
-                  fill = "rgba(212, 180, 117, 0.2)";
-                  stroke = "#F5E6C4";
-                  roleTag = "Cut, Kept";
-                  roleTagColor = "#F5E6C4";
+                  fill = "rgba(52, 211, 153, 0.16)";
+                  stroke = "#34D399";
+                  roleTag = "Cut, PRESERVED";
+                  roleTagColor = "#34D399";
                 }
                 strokeWidth = metrics.strokeUnit * 1.85;
               } else if (stockGrp) {
                 if (stockGrp.status === "COMPLETE") {
-                  fill = "rgba(212, 180, 117, 0.11)";
-                  stroke = "#D4B475";
-                  roleTag = "Kept";
-                  roleTagColor = "#F5E6C4";
+                  fill = "rgba(52, 211, 153, 0.10)";
+                  stroke = "#34D399";
+                  roleTag = "PRESERVED";
+                  roleTagColor = "#34D399";
                 } else if (stockGrp.status === "FAILED_MISSING") {
-                  fill = "rgba(217, 56, 58, 0.16)";
-                  stroke = "#D9383A";
-                  roleTag = "Missing";
-                  roleTagColor = "#F28B8D";
+                  fill = "rgba(229, 72, 77, 0.16)";
+                  stroke = "#E5484D";
+                  roleTag = "MISSING";
+                  roleTagColor = "#FF6369";
                 } else {
-                  fill = "rgba(143, 152, 166, 0.16)";
-                  stroke = "#8F98A6";
+                  fill = "rgba(245, 165, 36, 0.12)";
+                  stroke = "#F5A524";
                   strokeDasharray = `${metrics.strokeUnit * 3} ${metrics.strokeUnit * 2}`;
-                  roleTag = "Unreadable";
-                  roleTagColor = "#C8CFD8";
+                  roleTag = "UNKNOWN";
+                  roleTagColor = "#F5A524";
                 }
                 strokeWidth = metrics.strokeUnit * 1.45;
               } else if (showHeatmap && heat && heat.total > 0) {
                 const ratio = heat.failed / heat.total;
-                fill = `rgba(217, 56, 58, ${(0.06 + ratio * 0.34).toFixed(3)})`;
-                stroke = ratio > 0.5 ? "#D9383A" : "#2E3442";
+                fill = `rgba(229, 72, 77, ${(0.06 + ratio * 0.34).toFixed(3)})`;
+                stroke = ratio > 0.5 ? "#E5484D" : "#2A2E3A";
               } else if (info?.hasUnknown) {
-                fill = "rgba(143, 152, 166, 0.12)";
-                stroke = "#8F98A6";
+                fill = "rgba(245, 165, 36, 0.10)";
+                stroke = "#F5A524";
                 strokeDasharray = `${metrics.strokeUnit * 3} ${metrics.strokeUnit * 2}`;
               } else if (info?.hasCompletePacket) {
-                fill = "rgba(212, 180, 117, 0.13)";
-                stroke = "#D4B475";
+                fill = "rgba(52, 211, 153, 0.10)";
+                stroke = "#34D399";
                 strokeWidth = metrics.strokeUnit * 1.4;
               }
 
               if (isSelected) {
-                stroke = "#F5E6C4";
+                stroke = "#F5F6F7";
                 strokeWidth = metrics.strokeUnit * 2.0;
               }
 
@@ -319,11 +361,11 @@ export function StripSvgCanvas({
               const tooltipText = [
                 `Pocket ${cellLabel}`,
                 info?.hasCompletePacket
-                  ? "All 4 labels kept"
+                  ? "All 4 labels PRESERVED"
                   : info?.hasUnknown
-                    ? "Contains unreadable mark"
+                    ? "Contains UNKNOWN mark"
                     : info && info.instanceCount > 0
-                      ? `${info.instanceCount} printed marks`
+                      ? `${info.instanceCount} ${info.instanceCount === 1 ? "printed mark" : "printed marks"}`
                       : "Unlabeled pocket",
                 heatLabel ? `Failed cuts ${heatLabel}` : null,
                 roleTag ? roleTag : null,
@@ -337,7 +379,7 @@ export function StripSvgCanvas({
                   tabIndex={0}
                   role="button"
                   aria-label={tooltipText}
-                  className="cursor-pointer outline-none"
+                  className="cursor-pointer outline-none focus-visible:outline-2 focus-visible:outline-white/80"
                   onClick={handleActivate}
                   onKeyDown={(e) => {
                     if (e.key === "Enter" || e.key === " ") {
@@ -360,21 +402,23 @@ export function StripSvgCanvas({
                   {cell.pocket_keep_out && (
                     <polygon
                       points={pointsToAttr(cell.pocket_keep_out.points)}
-                      fill="none"
-                      stroke="#252B36"
-                      strokeOpacity={isDispensed ? 0.25 : 0.72}
+                      fill={isDispensed ? "none" : "#0B0C10"}
+                      fillOpacity={isDispensed ? 0 : 0.72}
+                      stroke="#2A2E3A"
+                      strokeOpacity={isDispensed ? 0.25 : 0.7}
                       strokeWidth={metrics.strokeUnit * 0.75}
                       strokeDasharray={`${metrics.strokeUnit * 2.2} ${metrics.strokeUnit * 1.8}`}
                     />
                   )}
 
                   <text
-                    x={cb.minX + cb.width * 0.08}
-                    y={cb.minY + cb.height * 0.19}
+                    x={cb.maxX - 1.4}
+                    y={cb.minY + 2.6}
+                    textAnchor="end"
                     fill={
                       isSelected || info?.hasCompletePacket || isOutgoing
                         ? "#F5F6F7"
-                        : "#A5AEBC"
+                        : "#949BA8"
                     }
                     fontSize={metrics.fontUnit * 0.92}
                     fontFamily="JetBrains Mono, ui-monospace, monospace"
@@ -385,21 +429,21 @@ export function StripSvgCanvas({
 
                   {(roleTag || heatLabel || info?.hasUnknown) && (
                     <text
-                      x={cb.maxX - cb.width * 0.07}
+                      x={cb.minX + cb.width * 0.07}
                       y={cb.minY + cb.height * 0.18}
-                      textAnchor="end"
+                      textAnchor="start"
                       fill={
                         roleTag
                           ? roleTagColor
                           : info?.hasUnknown
-                            ? "#C8CFD8"
-                            : "#F28B8D"
+                            ? "#F5A524"
+                            : "#FF6369"
                       }
                       fontSize={metrics.fontUnit * 0.58}
                       fontFamily="Inter, system-ui, sans-serif"
                       fontWeight={500}
                     >
-                      {roleTag ?? (heatLabel ? heatLabel : "Unreadable")}
+                      {roleTag ?? (heatLabel ? heatLabel : "UNKNOWN")}
                     </text>
                   )}
                 </g>
@@ -410,34 +454,39 @@ export function StripSvgCanvas({
               const state = classifyInstanceState(inst);
               const isSelected = selectedInstanceId === inst.instance_id;
               const ib = polygonBounds(inst.polygon);
+              const palette = FIELD_COLORS[inst.type];
 
               const fill =
                 state === "PRESERVED"
                   ? isSelected
-                    ? "rgba(212, 180, 117, 0.32)"
-                    : "rgba(212, 180, 117, 0.15)"
+                    ? palette.fillSelected
+                    : palette.fill
                   : state === "UNKNOWN"
                     ? "url(#striplint-hatch-unknown)"
-                    : "rgba(217, 56, 58, 0.22)";
+                    : "rgba(229, 72, 77, 0.22)";
 
               const stroke =
                 state === "PRESERVED"
                   ? isSelected
-                    ? "#F5E6C4"
-                    : "#D4B475"
+                    ? "#F5F6F7"
+                    : palette.stroke
                   : state === "UNKNOWN"
-                    ? "#C8CFD8"
-                    : "#D9383A";
+                    ? "#F5A524"
+                    : "#E5484D";
 
               const textColor =
                 state === "PRESERVED"
-                  ? "#F5F6F7"
+                  ? palette.text
                   : state === "UNKNOWN"
-                    ? "#C8CFD8"
-                    : "#F28B8D";
+                    ? "#F5A524"
+                    : "#FF6369";
 
               const safeRaw = sanitizeTranscribedText(inst.raw, "Empty");
-              const tooltipText = `${FIELD_SHORT_LABELS[inst.type]} (${STATE_PLAIN_LABELS[state]}): ${safeRaw}`;
+              const unknownReason = state === "UNKNOWN" ? getUnknownReason(inst) : null;
+              const stateLabel = unknownReason
+                ? `${CANONICAL_STATE_LABELS[state]} (${unknownReason})`
+                : CANONICAL_STATE_LABELS[state];
+              const tooltipText = `${FIELD_SHORT_LABELS[inst.type]} (${stateLabel}): ${safeRaw}`;
 
               return (
                 <g
@@ -445,7 +494,7 @@ export function StripSvgCanvas({
                   tabIndex={0}
                   role="button"
                   aria-label={tooltipText}
-                  className="cursor-pointer outline-none"
+                  className="cursor-pointer outline-none focus-visible:outline-2 focus-visible:outline-white/80"
                   onClick={(e) => {
                     e.stopPropagation();
                     if (customSplitMode && onToggleCustomSplitCell && inst.cell_hint) {
@@ -478,24 +527,27 @@ export function StripSvgCanvas({
                         : undefined
                     }
                   />
-                  {ib.height >= metrics.fontUnit * 0.7 && (
-                    <text
-                      x={ib.cx}
-                      y={ib.cy + metrics.fontUnit * 0.24}
-                      textAnchor="middle"
-                      fill={textColor}
-                      fontSize={Math.min(metrics.fontUnit * 0.58, ib.height * 0.72)}
-                      fontFamily="Inter, system-ui, sans-serif"
-                      fontWeight={500}
-                      pointerEvents="none"
-                    >
-                      {state === "UNKNOWN"
-                        ? `${FIELD_SHORT_LABELS[inst.type]}, Unreadable`
-                        : state === "MISSING"
-                          ? `${FIELD_SHORT_LABELS[inst.type]}, Missing`
-                          : FIELD_SHORT_LABELS[inst.type]}
-                    </text>
-                  )}
+                  {(() => {
+                    const labelFontSize = Math.max(1.1, Math.min(ib.height * 0.65, metrics.fontUnit));
+                    return (
+                      <text
+                        x={ib.cx}
+                        y={ib.cy + labelFontSize * 0.34}
+                        textAnchor="middle"
+                        fill={textColor}
+                        fontSize={labelFontSize}
+                        fontFamily="Inter, system-ui, sans-serif"
+                        fontWeight={500}
+                        pointerEvents="none"
+                      >
+                        {state === "UNKNOWN"
+                          ? `${FIELD_SHORT_LABELS[inst.type]}, UNKNOWN`
+                          : state === "MISSING"
+                            ? `${FIELD_SHORT_LABELS[inst.type]}, MISSING`
+                            : FIELD_SHORT_LABELS[inst.type]}
+                      </text>
+                    );
+                  })()}
                 </g>
               );
             })}
@@ -517,15 +569,15 @@ export function StripSvgCanvas({
                       <polyline
                         points={ptsAttr}
                         fill="none"
-                        stroke="#8F98A6"
-                        strokeOpacity={0.28}
+                        stroke="#E5484D"
+                        strokeOpacity={0.26}
                         strokeWidth={lossBandWidth}
                         strokeLinecap="round"
                       />
                       <polyline
                         points={ptsAttr}
                         fill="none"
-                        stroke="#C8CFD8"
+                        stroke="#FF6369"
                         strokeWidth={metrics.strokeUnit * 2.1}
                         strokeLinecap="round"
                       />
@@ -534,8 +586,8 @@ export function StripSvgCanvas({
                     <polyline
                       points={ptsAttr}
                       fill="none"
-                      stroke="#D9383A"
-                      strokeOpacity={seam.allowed === false ? 0.18 : 0.48}
+                      stroke="#E5484D"
+                      strokeOpacity={seam.allowed === false ? 0.16 : 0.48}
                       strokeWidth={metrics.strokeUnit * 0.9}
                       strokeDasharray={`${metrics.strokeUnit * 2.8} ${metrics.strokeUnit * 2.4}`}
                     />
@@ -547,27 +599,39 @@ export function StripSvgCanvas({
         </svg>
       </div>
 
-      <div className="flex flex-wrap items-center justify-between gap-4 text-xs text-[#788190]">
-        <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
-          <span className="inline-flex items-center gap-2">
-            <span className="h-2.5 w-2.5 rounded-sm border border-[#D4B475] bg-[#D4B475]/25" />
-            <span className="text-[#A5AEBC]">Kept label</span>
+      <div className="flex flex-wrap items-center justify-between gap-4 text-xs text-[#7C8494]">
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+          <span className="inline-flex items-center gap-1.5">
+            <span className="h-2.5 w-2.5 rounded-sm border border-[#60A5FA] bg-[#60A5FA]/20" />
+            <span className="text-[#B0B6C2]">Name</span>
           </span>
-          <span className="inline-flex items-center gap-2">
-            <span className="h-2.5 w-2.5 rounded-sm border border-[#D9383A] bg-[#D9383A]/25" />
-            <span className="text-[#F28B8D]">Missing or tear seam</span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="h-2.5 w-2.5 rounded-sm border border-[#34D399] bg-[#34D399]/20" />
+            <span className="text-[#B0B6C2]">Strength / PRESERVED</span>
           </span>
-          <span className="inline-flex items-center gap-2">
-            <span className="h-2.5 w-2.5 rounded-sm border border-dashed border-[#8F98A6] bg-[#8F98A6]/20" />
-            <span className="text-[#A5AEBC]">Unreadable or active cut</span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="h-2.5 w-2.5 rounded-sm border border-[#A78BFA] bg-[#A78BFA]/20" />
+            <span className="text-[#B0B6C2]">Batch</span>
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="h-2.5 w-2.5 rounded-sm border border-[#38BDF8] bg-[#38BDF8]/20" />
+            <span className="text-[#B0B6C2]">Expiry</span>
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="h-2.5 w-2.5 rounded-sm border border-dashed border-[#F5A524] bg-[#F5A524]/20" />
+            <span className="text-[#F5A524]">UNKNOWN</span>
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="h-2.5 w-2.5 rounded-sm border border-[#E5484D] bg-[#E5484D]/25" />
+            <span className="text-[#FF6369]">MISSING / Cut seam</span>
           </span>
         </div>
 
-        <span className="truncate text-[#A5AEBC]">
+        <span className="truncate font-mono-tech tabular-nums text-[#949BA8]">
           {hoveredCaption ??
             (customSplitMode
               ? "Click connected pockets to test a cut"
-              : `${geometry.cells.length} pockets`)}
+              : `${geometry.cells.length} ${geometry.cells.length === 1 ? "pocket" : "pockets"}`)}
         </span>
       </div>
     </div>

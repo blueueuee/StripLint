@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import math
+import re
 import time
 from collections import defaultdict
 from collections.abc import Sequence
@@ -101,6 +102,41 @@ def _dedupe_issues(issues: Sequence[str]) -> list[str]:
             seen.add(cleaned)
             ordered.append(cleaned)
     return ordered
+
+
+_INSTANCE_PREFIX_RE = re.compile(r"^inst-[A-Za-z0-9-]+:\s*(.+)$")
+
+
+def _prioritize_and_collapse_issues(issues: Sequence[str]) -> list[str]:
+    """Keep ``missing_required_fields`` first and collapse repeated per-instance issue classes."""
+    missing: list[str] = []
+    grouped: dict[str, int] = {}
+    for raw_issue in issues:
+        cleaned = raw_issue.strip()
+        if not cleaned:
+            continue
+        if cleaned.startswith("missing_required_fields"):
+            if cleaned not in missing:
+                missing.append(cleaned)
+            continue
+        match = _INSTANCE_PREFIX_RE.match(cleaned)
+        body = match.group(1).strip() if match else cleaned
+        grouped[body] = grouped.get(body, 0) + 1
+    collapsed = [
+        f"{count}× {body}" if count > 1 else body for body, count in grouped.items()
+    ]
+    return [*missing, *collapsed]
+
+
+def _evidence_rank(instances: Sequence[Instance]) -> tuple[int, int, int]:
+    """Rank validated extraction evidence by field coverage before raw box count."""
+    distinct_fields = {inst.type for inst in instances}
+    visible_fields = {
+        inst.type
+        for inst in instances
+        if inst.observation_state == ObservationState.VISIBLE
+    }
+    return (len(distinct_fields), len(visible_fields), len(instances))
 
 
 def _parse_strict_payload(
@@ -564,6 +600,18 @@ class ExtractionRouter:
                     config=self._config,
                     seed_prefix="inst-p1",
                 )
+                missing_fields = [
+                    ft.value
+                    for ft in FieldType
+                    if not any(i.type == ft for i in pass1_validation.instances)
+                ]
+                if missing_fields:
+                    pass1_issues.append(
+                        f"missing_required_fields: Pass 1 returned zero occurrences for "
+                        f"{', '.join(missing_fields)}; carefully re-scan 90-degree "
+                        "rotated/vertical foil margins for BATCH/EXPIRY and small-print "
+                        "composition blocks or headings for STRENGTH"
+                    )
                 pass1_issues.extend(pass1_validation.blockers)
                 pass1_issues.extend(pass1_validation.issues)
                 pass1_issues.extend(pass1_validation.name_alias_warnings)
@@ -571,6 +619,7 @@ class ExtractionRouter:
                     pass1_validation.needs_fallback
                     or bool(pass1_validation.blockers)
                     or (not pass1_validation.instances)
+                    or bool(missing_fields)
                 )
 
         active_validation: SemanticValidationResult | None = pass1_validation
@@ -597,10 +646,11 @@ class ExtractionRouter:
                 allow_crop_after_pass2 = False
             else:
                 fallback_triggered = True
+                pass2_issues_to_fix = _prioritize_and_collapse_issues(pass1_issues)
                 pass2_prompt = build_extraction_prompt(
                     view_spec.view_id,
                     pass_kind="neon_retry",
-                    issues_to_fix=pass1_issues,
+                    issues_to_fix=pass2_issues_to_fix,
                 )
                 pass2_call, pass2_err = self._invoke_client(
                     model_id=self._config.fallback_model,
@@ -654,9 +704,13 @@ class ExtractionRouter:
                             ]
                         else:
                             # Choose the richer valid-evidence set and emit matching issue IDs
-                            p1_count = len(pass1_validation.instances) if pass1_validation else 0
-                            p2_count = len(pass2_validation.instances)
-                            if (p2_count >= p1_count and p2_count > 0) or pass1_validation is None:
+                            p1_rank = (
+                                _evidence_rank(pass1_validation.instances)
+                                if pass1_validation
+                                else (0, 0, 0)
+                            )
+                            p2_rank = _evidence_rank(pass2_validation.instances)
+                            if (p2_rank >= p1_rank and p2_rank[2] > 0) or pass1_validation is None:
                                 active_validation = pass2_validation
                                 model_used = self._config.fallback_model
                                 unresolved_issues.extend(pass2_validation.blockers)
@@ -720,20 +774,9 @@ class ExtractionRouter:
                         targeted_crop_used = True
                         cropped_target_id = target_inst.instance_id
 
-                        # After a Pass 2 timeout, recover quickly on first_pass_model (Helium).
-                        use_fallback_for_crop = (
-                            fallback_triggered and allow_fallback_neon and not pass2_timed_out
-                        )
-                        crop_model = (
-                            self._config.fallback_model
-                            if use_fallback_for_crop
-                            else self._config.first_pass_model
-                        )
-                        crop_thinking = (
-                            self._config.fallback_thinking_level
-                            if use_fallback_for_crop
-                            else self._config.first_pass_thinking_level
-                        )
+                        # Route Pass 3 targeted crops to the fast first-pass model at low thinking.
+                        crop_model = self._config.first_pass_model
+                        crop_thinking = "low"
                         crop_hint = (
                             f"Field type hint: {target_inst.type.value}; "
                             f"previous observation was {target_inst.observation_state.value}"
@@ -803,6 +846,20 @@ class ExtractionRouter:
         # ------------------------------------------------------------------
         # Honest manual-review determination
         # ------------------------------------------------------------------
+        missing_visible_fields = [
+            ft.value
+            for ft in FieldType
+            if not any(
+                inst.type == ft and inst.observation_state == ObservationState.VISIBLE
+                for inst in instances
+            )
+        ]
+        if missing_visible_fields:
+            unresolved_issues.append(
+                "missing_required_fields: Final extraction has zero visible occurrences for "
+                f"{', '.join(missing_visible_fields)}."
+            )
+
         deduped_issues = _dedupe_issues(unresolved_issues)
         has_alias_warnings = (
             active_validation is not None and bool(active_validation.name_alias_warnings)
@@ -835,6 +892,7 @@ class ExtractionRouter:
             and not has_alias_warnings
             and not post_crop_contradictions
             and not has_uncertain
+            and not missing_visible_fields
             and not non_target_issues
         ):
             manual_review_required = False
@@ -846,6 +904,7 @@ class ExtractionRouter:
                 or still_needs_fallback
                 or has_uncertain
                 or has_alias_warnings
+                or bool(missing_visible_fields)
                 or bool(deduped_issues)
                 or (not instances)
             )

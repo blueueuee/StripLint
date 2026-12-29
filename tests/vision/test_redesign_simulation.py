@@ -22,6 +22,7 @@ from backend.vision.redesign_simulation import (
     build_smart_review_summary,
     check_template_overflow,
     compare_fragment_before_after,
+    derive_cell_proportional_templates,
     run_provisional_real_photo_redesign,
     run_redesign_optimization,
     select_auto_audit_plan,
@@ -1430,3 +1431,232 @@ class TestStage5BProvisionalAutoRedesignAndSmartReview:
         assert opt_15.independent_check_passed is True
         assert opt_15.optimized_kpi is not None
         assert opt_15.optimized_kpi.joint_successes > opt_15.baseline_kpi.joint_successes
+
+    def test_anchor_sites_pairwise_disjoint_across_all_layers(self) -> None:
+        from shapely.geometry import Polygon as ShapelyPolygon
+
+        sim = build_canonical_synthetic_simulation("CG", granularity="independent_fields")
+        assert sim.snapshot.process_profile is not None
+        by_cell: dict[str, list[ShapelyPolygon]] = {}
+        for anc in sim.snapshot.process_profile.anchors:
+            poly = ShapelyPolygon([(p.x, p.y) for p in anc.polygon.points])
+            by_cell.setdefault(anc.cell_id, []).append(poly)
+        assert by_cell
+        for cid, polys in by_cell.items():
+            assert len(polys) >= 4
+            for i in range(len(polys)):
+                for j in range(i + 1, len(polys)):
+                    inter_area = polys[i].intersection(polys[j]).area
+                    assert inter_area <= 1e-6, f"Cell {cid} anchors {i} and {j} overlap: {inter_area}"
+
+    def test_derive_cell_proportional_templates_uses_4_row_height_budget(self) -> None:
+        cell = CellGeometry(cell_id="C01", polygon=_rect(0.0, 0.0, 100.0, 100.0), label="C01")
+        tpls = derive_cell_proportional_templates(
+            [cell],
+            strip_width_mm=20.0,
+            strip_height_mm=16.0,
+            outline_width=100.0,
+            outline_height=100.0,
+            printable_margin_mm=1.0,
+        )
+        expected_h = round(max(1.4, min(3.2, (16.0 - 2.0 - 2.0) / 4.0)), 2)
+        expected_coder_h = round(min(2.4, expected_h), 2)
+        assert len(tpls) == 4
+        for t in tpls:
+            if t.layer == LayerType.VARIABLE_CODER:
+                assert t.height_mm == pytest.approx(expected_coder_h)
+            else:
+                assert t.height_mm == pytest.approx(expected_h)
+
+    def test_abundant_registered_artwork_stays_locked_at_observed_positions(self) -> None:
+        handoff = _make_photo_audit_handoff(batch_unreadable=False)
+        extra_names = [
+            handoff.instances[0].model_copy(
+                update={
+                    "instance_id": "inst-name-a",
+                    "cell_hint": "A",
+                    "polygon": _rect(20.0, 15.0, 160.0, 40.0),
+                }
+            ),
+            handoff.instances[0].model_copy(
+                update={
+                    "instance_id": "inst-name-c",
+                    "cell_hint": "C",
+                    "polygon": _rect(420.0, 15.0, 560.0, 40.0),
+                }
+            ),
+            handoff.instances[0].model_copy(
+                update={
+                    "instance_id": "inst-name-d",
+                    "cell_hint": "D",
+                    "polygon": _rect(20.0, 215.0, 160.0, 240.0),
+                }
+            ),
+        ]
+        all_insts = [*handoff.instances, *extra_names]
+        eng_val = validate_design(
+            ValidateRequest(
+                revision=handoff.child_revision,
+                geometry=handoff.geometry,
+                instances=all_insts,
+            )
+        )
+        h_multi = handoff.model_copy(update={"instances": all_insts, "engine_validation": eng_val})
+        assump = HypotheticalRedesignAssumptions(
+            source_strip_id=h_multi.strip_id,
+            source_photo_revision_id=h_multi.child_revision.revision_id,
+            source_photo_revision_digest=h_multi.child_revision.revision_digest,
+            assumptions_accepted_by_reviewer=True,
+            reviewer="reviewer-alice",
+            strip_width_mm=90.0,
+            strip_height_mm=60.0,
+            placement_granularity="independent_fields",
+            allow_relocation_of_existing=True,
+            field_templates=[
+                FieldTemplateAssumptions(
+                    field=FieldType.NAME,
+                    width_mm=14.0,
+                    height_mm=3.0,
+                    layer=LayerType.REGISTERED_ARTWORK,
+                ),
+                FieldTemplateAssumptions(
+                    field=FieldType.STRENGTH,
+                    width_mm=12.0,
+                    height_mm=3.0,
+                    layer=LayerType.REGISTERED_ARTWORK,
+                ),
+                FieldTemplateAssumptions(
+                    field=FieldType.BATCH,
+                    width_mm=14.0,
+                    height_mm=3.0,
+                    layer=LayerType.VARIABLE_CODER,
+                ),
+                FieldTemplateAssumptions(
+                    field=FieldType.EXPIRY,
+                    width_mm=14.0,
+                    height_mm=3.0,
+                    layer=LayerType.VARIABLE_CODER,
+                ),
+            ],
+        )
+        sim = build_design_simulation_snapshot(h_multi, assump)
+        assert sim.snapshot.process_profile is not None
+        rb_map = {rb.field: rb.min_copies for rb in sim.snapshot.process_profile.repetition_bounds}
+        assert rb_map[FieldType.NAME] == 1
+        assert rb_map[FieldType.BATCH] == 1
+        assert sim.assumptions_summary["locked_abundant_fields"] == ["NAME"]
+        name_insts = [i for i in sim.snapshot.instances if i.type == FieldType.NAME]
+        assert len(name_insts) == 4
+        assert all(i.permission == PlacementPermission.LOCKED for i in name_insts)
+        batch_insts = [i for i in sim.snapshot.instances if i.type == FieldType.BATCH]
+        assert len(batch_insts) == 1
+        assert batch_insts[0].permission == PlacementPermission.MOVABLE
+
+    def test_provisional_3x5_sets_grid_shape_rectangular_90_and_colocates_placeholders(self) -> None:
+        from backend.engine.topology import enumerate_rectangular_events
+        from backend.vision.pocket_geometry import build_grid_or_voronoi_partition
+        from shared.schemas import ExecutionMode, GridShape
+
+        outline = _rect(0.0, 0.0, 500.0, 300.0)
+        centers = [(50.0 + c * 100.0, 50.0 + r * 100.0) for r in range(3) for c in range(5)]
+        cells, seams = build_grid_or_voronoi_partition(centers, outline)
+        assert all(c.row is not None and c.col is not None for c in cells)
+
+        rev = SourceRevision(
+            revision_id="rev-3x5-test",
+            design_id="design-3x5-test",
+            product_id="prod-3x5-test",
+            source_permission="authorized_synthetic_demo",
+            artifact_digest=compute_canonical_digest({"strip": "3x5"}),
+            side="foil_back",
+            width=500.0,
+            height=300.0,
+            unit="px",
+            forward_transform=Transform2D.identity(),
+            inverse_transform=Transform2D.identity(),
+            scale_evidence="uncalibrated_photo_px",
+            evidence_level=EvidenceLevel.PHOTO_AUDIT,
+            reviewer="test",
+            timestamp=datetime(2026, 12, 29, 12, 0, tzinfo=UTC),
+            model_provenance="test-fixture",
+        )
+        # Seed NAME and STRENGTH visible, plus unreadable BATCH in C01 and EXPIRY in C08
+        ext = ExtractResponse(
+            revision=rev,
+            model_used="test-fixture",
+            instances=[
+                Instance(
+                    instance_id="inst-name",
+                    type=FieldType.NAME,
+                    raw="DEMOSTAT",
+                    polygon=_rect(15.0, 15.0, 85.0, 35.0),
+                    layer=LayerType.REGISTERED_ARTWORK,
+                    observation_state=ObservationState.VISIBLE,
+                    review_state=ReviewState.CONFIRMED,
+                    cell_hint="C01",
+                ),
+                Instance(
+                    instance_id="inst-str",
+                    type=FieldType.STRENGTH,
+                    raw="650 mg",
+                    polygon=_rect(15.0, 40.0, 85.0, 60.0),
+                    layer=LayerType.REGISTERED_ARTWORK,
+                    observation_state=ObservationState.VISIBLE,
+                    review_state=ReviewState.CONFIRMED,
+                    cell_hint="C01",
+                ),
+                Instance(
+                    instance_id="inst-batch-stub",
+                    type=FieldType.BATCH,
+                    raw=None,
+                    polygon=_rect(15.0, 65.0, 85.0, 85.0),
+                    layer=LayerType.VARIABLE_CODER,
+                    observation_state=ObservationState.UNREADABLE,
+                    review_state=ReviewState.CONFIRMED,
+                    cell_hint="C01",
+                ),
+                Instance(
+                    instance_id="inst-exp-stub",
+                    type=FieldType.EXPIRY,
+                    raw=None,
+                    polygon=_rect(215.0, 165.0, 285.0, 185.0),
+                    layer=LayerType.VARIABLE_CODER,
+                    observation_state=ObservationState.UNREADABLE,
+                    review_state=ReviewState.CONFIRMED,
+                    cell_hint="C08",
+                ),
+            ],
+        )
+
+        sim = build_provisional_real_photo_simulation(
+            strip_id="strip-3x5-test",
+            ext=ext,
+            strip_width_mm=100.0,
+            strip_height_mm=60.0,
+            cells=cells,
+            seams=seams,
+            outline=outline,
+        )
+        assert not sim.blockers
+        assert sim.snapshot.geometry.grid_shape == GridShape(rows=3, cols=5)
+        assert sim.plan.execution_mode == ExecutionMode.RECTANGULAR
+        # (3*4/2) * (5*6/2) - 1 full strip = 89 proper rectangular subsets
+        assert len(enumerate_rectangular_events(sim.snapshot.geometry)) == 89
+
+        # Both BATCH and EXPIRY anchors must exist in every single cell (C01..C15)
+        assert sim.snapshot.process_profile is not None
+        coder_cells: dict[str, set[str]] = {}
+        for anc in sim.snapshot.process_profile.anchors:
+            if anc.layer == LayerType.VARIABLE_CODER:
+                coder_cells.setdefault(anc.cell_id, set()).update(anc.allowed_template_ids)
+        assert len(coder_cells) == 15
+        for cid, tids in coder_cells.items():
+            assert "tpl-sim-batch" in tids, f"Cell {cid} missing BATCH anchor"
+            assert "tpl-sim-expiry" in tids, f"Cell {cid} missing EXPIRY anchor"
+
+        # Missing BATCH & EXPIRY synthetic placeholders must co-locate in the central cell (C08)
+        ph_batch = next(i for i in sim.snapshot.instances if i.type == FieldType.BATCH)
+        ph_exp = next(i for i in sim.snapshot.instances if i.type == FieldType.EXPIRY)
+        assert ph_batch.cell_hint == "C08"
+        assert ph_exp.cell_hint == "C08"
+        assert ph_batch.cell_hint == ph_exp.cell_hint

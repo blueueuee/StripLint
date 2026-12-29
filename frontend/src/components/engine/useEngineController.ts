@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   BudgetResponse,
   DesignDelta,
@@ -72,8 +72,9 @@ function makeInitialHistory(code: DesignCode, snap: DesignSnapshot): RevisionHis
   ];
 }
 
-export function useEngineController() {
+export function useEngineController(isSandboxActive = true) {
   const [apiOnline, setApiOnline] = useState(false);
+  const hydratedRef = useRef(false);
   const [activePreset, setActivePreset] = useState<DesignCode>("CG");
   const [history, setHistory] = useState<RevisionHistoryEntry[]>(() =>
     makeInitialHistory("CG", BUNDLED_CG),
@@ -104,9 +105,40 @@ export function useEngineController() {
 
   const [coderDriftStress, setCoderDriftStress] = useState(false);
   const [auditLoading, setAuditLoading] = useState(false);
+  const [auditError, setAuditError] = useState<string | null>(null);
   const [auditBundle, setAuditBundle] = useState<ResultBundle | null>(BUNDLED_MOCK_BUNDLE);
   const [bundleDigest, setBundleDigest] = useState<string | null>(null);
   const [revisionDigest, setRevisionDigest] = useState<string | null>(null);
+
+  const auditSeqRef = useRef(0);
+  const presetSeqRef = useRef(0);
+  const optSeqRef = useRef(0);
+  const budgetSeqRef = useRef(0);
+  const replaySeqRef = useRef(0);
+  const compareSeqRef = useRef(0);
+  const extractSeqRef = useRef(0);
+  const visualSeqRef = useRef(0);
+  const auditAbortRef = useRef<AbortController | null>(null);
+  const presetAbortRef = useRef<AbortController | null>(null);
+  const optAbortRef = useRef<AbortController | null>(null);
+  const budgetAbortRef = useRef<AbortController | null>(null);
+  const replayAbortRef = useRef<AbortController | null>(null);
+  const compareAbortRef = useRef<AbortController | null>(null);
+  const extractAbortRef = useRef<AbortController | null>(null);
+  const visualAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      auditAbortRef.current?.abort();
+      presetAbortRef.current?.abort();
+      optAbortRef.current?.abort();
+      budgetAbortRef.current?.abort();
+      replayAbortRef.current?.abort();
+      compareAbortRef.current?.abort();
+      extractAbortRef.current?.abort();
+      visualAbortRef.current?.abort();
+    };
+  }, []);
 
   const [selectedCompareCode, setSelectedCompareCode] = useState<DesignCode>("CGJ");
   const [compareDelta, setCompareDelta] = useState<DesignDelta | null>(null);
@@ -212,7 +244,11 @@ export function useEngineController() {
       const preset = presetOverride ?? activePreset;
       const isOnline = onlineOverride ?? apiOnline;
 
+      auditAbortRef.current?.abort();
+      const seq = ++auditSeqRef.current;
+
       setAuditLoading(true);
+      setAuditError(null);
 
       if (!isOnline) {
         setAuditBundle(
@@ -231,13 +267,20 @@ export function useEngineController() {
         return;
       }
 
+      const controller = new AbortController();
+      auditAbortRef.current = controller;
+
       try {
-        const val = await postValidate({
-          revision: target.revision,
-          geometry: target.geometry,
-          instances: target.instances,
-          process_profile: target.processProfile,
-        });
+        const val = await postValidate(
+          {
+            revision: target.revision,
+            geometry: target.geometry,
+            instances: target.instances,
+            process_profile: target.processProfile,
+          },
+          controller.signal,
+        );
+        if (seq !== auditSeqRef.current) return;
         setRevisionDigest(val.revision_digest);
 
         const plan = buildAuditPlan({
@@ -246,31 +289,34 @@ export function useEngineController() {
           targetJointFraction: budgetTargetJoint,
         });
 
-        const auditRes = await postAudit({
-          revision: target.revision,
-          geometry: target.geometry,
-          instances: target.instances,
-          process_profile: target.processProfile,
-          plan,
-          preliminary_draft: target.unknownCount > 0,
-        });
+        const auditRes = await postAudit(
+          {
+            revision: target.revision,
+            geometry: target.geometry,
+            instances: target.instances,
+            process_profile: target.processProfile,
+            plan,
+            preliminary_draft: target.unknownCount > 0,
+          },
+          controller.signal,
+        );
+        if (seq !== auditSeqRef.current) return;
 
         setAuditBundle(auditRes.bundle);
         setBundleDigest(auditRes.bundle_digest);
         setRevisionDigest(auditRes.revision_digest);
+        setAuditError(null);
         setDownstreamStale(false);
-      } catch {
-        setAuditBundle(
-          buildOfflineFallbackBundle(
-            preset,
-            BUNDLED_MOCK_BUNDLE,
-            target.revision,
-            target.geometry,
-            target.instances,
-          ),
-        );
+      } catch (err) {
+        if (seq !== auditSeqRef.current) return;
+        if (err instanceof DOMException && err.name === "AbortError") return;
+        if (err instanceof Error && err.name === "AbortError") return;
+        const msg = err instanceof ApiError ? err.detail : String(err);
+        setAuditError(`Live audit failed: ${msg}`);
       } finally {
-        setAuditLoading(false);
+        if (seq === auditSeqRef.current) {
+          setAuditLoading(false);
+        }
       }
     },
     [activePreset, apiOnline, budgetTargetJoint, coderDriftStress, currentEntry],
@@ -279,25 +325,53 @@ export function useEngineController() {
   const handleSelectPreset = useCallback(
     async (code: DesignCode, forceOnline?: boolean) => {
       const online = forceOnline ?? apiOnline;
+      presetAbortRef.current?.abort();
+      optAbortRef.current?.abort();
+      budgetAbortRef.current?.abort();
+      replayAbortRef.current?.abort();
+      extractAbortRef.current?.abort();
+      visualAbortRef.current?.abort();
+      const presetSeq = ++presetSeqRef.current;
+      optSeqRef.current += 1;
+      budgetSeqRef.current += 1;
+      replaySeqRef.current += 1;
+      extractSeqRef.current += 1;
+      visualSeqRef.current += 1;
+
       setActivePreset(code);
       setActiveReplayStepIndex(null);
       setCustomSplitCells([]);
       setCustomSplitMode(false);
       setUploadNotice(null);
+      setAuditBundle(null);
+      setBundleDigest(null);
+      setRevisionDigest(null);
+      setReplayResult(null);
+      setDownstreamStale(false);
+      setAuditError(null);
       setOptResult(null);
       setOptError(null);
+      setOptLoading(false);
       setBudgetResult(null);
       setBudgetError(null);
+      setBudgetLoading(false);
       setVisualResult(null);
       setVisualError(null);
+      setVisualLoading(false);
+      setReplayError(null);
 
       let snap = loadBundledFixture(code);
       if (online) {
+        const controller = new AbortController();
+        presetAbortRef.current = controller;
         try {
-          snap = await fetchFixture(code);
-        } catch {
-          // Keep bundled fixture fallback
+          snap = await fetchFixture(code, controller.signal);
+        } catch (err) {
+          if (presetSeq !== presetSeqRef.current) return;
+          if (err instanceof Error && err.name === "AbortError") return;
+          // Keep bundled fixture fallback if fixture fetch fails
         }
+        if (presetSeq !== presetSeqRef.current) return;
       }
 
       const initHist = makeInitialHistory(code, snap);
@@ -308,18 +382,28 @@ export function useEngineController() {
 
       const entry = initHist[0];
       await runLiveAudit(entry, coderDriftStress, code, online);
+      if (presetSeq !== presetSeqRef.current) return;
 
       if (online) {
+        const rSeq = ++replaySeqRef.current;
+        const rCtrl = new AbortController();
+        replayAbortRef.current = rCtrl;
         try {
-          const rep = await postReplay({
-            revision: entry.revision,
-            geometry: entry.geometry,
-            instances: entry.instances,
-            plan: buildAuditPlan({ planId: `replay-${code}`, coderDriftStress }),
-            traces: [buildDefaultReplayTrace(entry.geometry)],
-          });
+          const rep = await postReplay(
+            {
+              revision: entry.revision,
+              geometry: entry.geometry,
+              instances: entry.instances,
+              plan: buildAuditPlan({ planId: `replay-${code}`, coderDriftStress }),
+              traces: [buildDefaultReplayTrace(entry.geometry)],
+            },
+            rCtrl.signal,
+          );
+          if (presetSeq !== presetSeqRef.current || rSeq !== replaySeqRef.current) return;
           setReplayResult(rep.results[0] ?? null);
-        } catch {
+        } catch (err) {
+          if (presetSeq !== presetSeqRef.current || rSeq !== replaySeqRef.current) return;
+          if (err instanceof Error && err.name === "AbortError") return;
           setReplayResult(code === "CG" ? BUNDLED_MOCK_BUNDLE.replay_results?.[0] ?? null : null);
         }
       } else {
@@ -330,18 +414,21 @@ export function useEngineController() {
   );
 
   useEffect(() => {
+    if (!isSandboxActive || hydratedRef.current) return;
     let cancelled = false;
+    const controller = new AbortController();
     (async () => {
       try {
-        const h = await checkHealth();
+        const h = await checkHealth(controller.signal);
         if (cancelled) return;
         const ready = h.status === "ok" && h.ready !== false;
         setApiOnline(ready);
         if (ready) {
           let snap = loadBundledFixture("CG");
           try {
-            snap = await fetchFixture("CG");
-          } catch {
+            snap = await fetchFixture("CG", controller.signal);
+          } catch (err) {
+            if (cancelled || (err instanceof Error && err.name === "AbortError")) return;
             // Keep bundled CG
           }
           if (cancelled) return;
@@ -350,40 +437,57 @@ export function useEngineController() {
           setHistoryCursor(0);
           const entry = initHist[0];
           await runLiveAudit(entry, false, "CG", true);
+          if (cancelled) return;
           try {
-            const cmp = await fetchCompare("CGJ", "CG");
+            const cmp = await fetchCompare("CGJ", "CG", controller.signal);
             if (!cancelled) setCompareDelta(cmp);
-          } catch {
+          } catch (err) {
+            if (cancelled || (err instanceof Error && err.name === "AbortError")) return;
             // Ignore prefetch failure
           }
+          if (cancelled) return;
           try {
-            const rep = await postReplay({
-              revision: entry.revision,
-              geometry: entry.geometry,
-              instances: entry.instances,
-              plan: buildAuditPlan({ planId: "replay-cg-init", coderDriftStress: false }),
-              traces: [buildDefaultReplayTrace(entry.geometry)],
-            });
+            const rep = await postReplay(
+              {
+                revision: entry.revision,
+                geometry: entry.geometry,
+                instances: entry.instances,
+                plan: buildAuditPlan({ planId: "replay-cg-init", coderDriftStress: false }),
+                traces: [buildDefaultReplayTrace(entry.geometry)],
+              },
+              controller.signal,
+            );
             if (!cancelled) setReplayResult(rep.results[0] ?? null);
-          } catch {
+          } catch (err) {
+            if (cancelled || (err instanceof Error && err.name === "AbortError")) return;
             // Keep bundled fallback
           }
         }
-      } catch {
-        if (!cancelled) setApiOnline(false);
+        if (!cancelled) hydratedRef.current = true;
+      } catch (err) {
+        if (cancelled || (err instanceof Error && err.name === "AbortError")) return;
+        if (!cancelled) {
+          setApiOnline(false);
+          hydratedRef.current = true;
+        }
       }
     })();
     return () => {
       cancelled = true;
+      controller.abort();
     };
-    // Run once on mount
+    // Hydrate once when entering the 2x5 Sandbox
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [isSandboxActive]);
 
   useEffect(() => {
+    compareAbortRef.current?.abort();
+    const seq = ++compareSeqRef.current;
+
     if (!apiOnline) {
       setCompareDelta(null);
       setCompareError(null);
+      setCompareLoading(false);
       return;
     }
     if (selectedCompareCode === "CG") {
@@ -398,26 +502,30 @@ export function useEngineController() {
         rejection_reasons: [],
       });
       setCompareError(null);
+      setCompareLoading(false);
       return;
     }
     let cancelled = false;
+    const controller = new AbortController();
+    compareAbortRef.current = controller;
     setCompareLoading(true);
     setCompareError(null);
-    fetchCompare(selectedCompareCode, "CG")
+    fetchCompare(selectedCompareCode, "CG", controller.signal)
       .then((delta) => {
-        if (!cancelled) setCompareDelta(delta);
+        if (!cancelled && seq === compareSeqRef.current) setCompareDelta(delta);
       })
       .catch((err) => {
-        if (!cancelled) {
-          setCompareError(err instanceof ApiError ? err.detail : String(err));
-          setCompareDelta(null);
-        }
+        if (cancelled || seq !== compareSeqRef.current) return;
+        if (err instanceof Error && err.name === "AbortError") return;
+        setCompareError(err instanceof ApiError ? err.detail : String(err));
+        setCompareDelta(null);
       })
       .finally(() => {
-        if (!cancelled) setCompareLoading(false);
+        if (!cancelled && seq === compareSeqRef.current) setCompareLoading(false);
       });
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [apiOnline, selectedCompareCode]);
 
@@ -448,11 +556,19 @@ export function useEngineController() {
   );
 
   const handleConfirmInstance = useCallback(
-    (inst: Instance) => {
+    (inst: Instance, overrideRaw?: string) => {
+      const resolvedRaw = (overrideRaw ?? inst.raw ?? inst.approved_value_ref ?? "").trim();
+      if (!resolvedRaw) {
+        setUploadNotice(
+          `Cannot mark ${FIELD_PLAIN_LABELS[inst.type]} as Preserved without text. Enter verified text or keep it Unreadable / Missing.`,
+        );
+        return;
+      }
+      setUploadNotice(null);
       mutateInstance(inst.instance_id, `Confirmed ${FIELD_PLAIN_LABELS[inst.type]}`, {
         observation_state: "visible",
         review_state: "confirmed",
-        raw: inst.raw || inst.approved_value_ref || "Verified",
+        raw: resolvedRaw,
         issue: null,
         reason: null,
       });
@@ -487,8 +603,25 @@ export function useEngineController() {
   const handleImageUpload = useCallback(
     async (file: File) => {
       setUploadNotice(null);
-      const mimeType: "image/jpeg" | "image/png" =
-        file.type === "image/jpeg" ? "image/jpeg" : "image/png";
+      const maxUploadBytes = 10 * 1024 * 1024;
+      if (file.type !== "image/png" && file.type !== "image/jpeg") {
+        setUploadNotice("Please upload a PNG or JPEG image file.");
+        return;
+      }
+      if (file.size === 0) {
+        setUploadNotice("Selected image file is empty.");
+        return;
+      }
+      if (file.size > maxUploadBytes) {
+        setUploadNotice("Image exceeds the 10 MiB limit. Choose a smaller PNG or JPEG file.");
+        return;
+      }
+      const mimeType: "image/jpeg" | "image/png" = file.type;
+
+      extractAbortRef.current?.abort();
+      const seq = ++extractSeqRef.current;
+      const controller = new AbortController();
+      extractAbortRef.current = controller;
 
       const dataUrl = await new Promise<string>((resolve, reject) => {
         const reader = new FileReader();
@@ -496,6 +629,7 @@ export function useEngineController() {
         reader.onerror = () => reject(new Error("Could not read image file"));
         reader.readAsDataURL(file);
       });
+      if (seq !== extractSeqRef.current || controller.signal.aborted) return;
 
       const base64 = dataUrl.includes(",") ? dataUrl.split(",")[1] : dataUrl;
 
@@ -511,16 +645,20 @@ export function useEngineController() {
 
       setExtractLoading(true);
       try {
-        const res = await postExtract({
-          design_id: revision.design_id,
-          product_id: revision.product_id,
-          source_authorized: true,
-          source_permission: "authorized_synthetic_upload",
-          image_base64: base64,
-          mime_type: mimeType,
-          view_id: "foil-upload-1",
-          allow_fallback_neon: true,
-        });
+        const res = await postExtract(
+          {
+            design_id: revision.design_id,
+            product_id: revision.product_id,
+            source_authorized: true,
+            source_permission: "authorized_synthetic_upload",
+            image_base64: base64,
+            mime_type: mimeType,
+            view_id: "foil-upload-1",
+            allow_fallback_neon: true,
+          },
+          controller.signal,
+        );
+        if (seq !== extractSeqRef.current) return;
         const extracted = res.instances ?? [];
         pushRevision(`Read labels from ${file.name}`, () => ({
           revisionUpdates: { ...res.revision, model_provenance: res.model_used },
@@ -533,6 +671,8 @@ export function useEngineController() {
             (res.manual_review_required ? ". Manual confirmation required." : ""),
         );
       } catch (err) {
+        if (seq !== extractSeqRef.current) return;
+        if (err instanceof Error && err.name === "AbortError") return;
         const msg = err instanceof ApiError ? err.detail : String(err);
         pushRevision(`Uploaded ${file.name}`, () => ({
           sourceImageUrl: dataUrl,
@@ -541,7 +681,9 @@ export function useEngineController() {
         setShowSourceImage(true);
         setUploadNotice(`Photo mounted for manual review (${sanitizeTranscribedText(msg)})`);
       } finally {
-        setExtractLoading(false);
+        if (seq === extractSeqRef.current) {
+          setExtractLoading(false);
+        }
       }
     },
     [apiOnline, instances, pushRevision, revision.design_id, revision.product_id],
@@ -550,6 +692,11 @@ export function useEngineController() {
   // Automatic fresh audit handshake before optimization
   const handleRunOptimize = useCallback(async () => {
     if (!apiOnline || evidenceLevel === "photo_audit" || !processProfile) return;
+    optAbortRef.current?.abort();
+    const seq = ++optSeqRef.current;
+    const controller = new AbortController();
+    optAbortRef.current = controller;
+
     setOptLoading(true);
     setOptError(null);
     setOptResult(null);
@@ -583,31 +730,43 @@ export function useEngineController() {
         },
       });
 
-      const freshAudit = await postAudit({
-        revision,
-        geometry,
-        instances,
-        process_profile: targetProfile,
-        plan: targetPlan,
-      });
+      const freshAudit = await postAudit(
+        {
+          revision,
+          geometry,
+          instances,
+          process_profile: targetProfile,
+          plan: targetPlan,
+        },
+        controller.signal,
+      );
+      if (seq !== optSeqRef.current) return;
       setBundleDigest(freshAudit.bundle_digest);
       setRevisionDigest(freshAudit.revision_digest);
 
-      const optRes = await postOptimize({
-        revision,
-        geometry,
-        instances,
-        process_profile: targetProfile,
-        plan: targetPlan,
-        audit_digest: freshAudit.bundle_digest,
-        objective_override: "stable_joint",
-        allow_relocation: optAllowRelocation,
-      });
+      const optRes = await postOptimize(
+        {
+          revision,
+          geometry,
+          instances,
+          process_profile: targetProfile,
+          plan: targetPlan,
+          audit_digest: freshAudit.bundle_digest,
+          objective_override: "stable_joint",
+          allow_relocation: optAllowRelocation,
+        },
+        controller.signal,
+      );
+      if (seq !== optSeqRef.current) return;
       setOptResult(optRes);
     } catch (err) {
+      if (seq !== optSeqRef.current) return;
+      if (err instanceof Error && err.name === "AbortError") return;
       setOptError(err instanceof ApiError ? err.detail : String(err));
     } finally {
-      setOptLoading(false);
+      if (seq === optSeqRef.current) {
+        setOptLoading(false);
+      }
     }
   }, [
     apiOnline,
@@ -651,6 +810,11 @@ export function useEngineController() {
   // Automatic fresh audit handshake before budget frontier
   const handleRunBudget = useCallback(async () => {
     if (!apiOnline || evidenceLevel === "photo_audit" || !processProfile) return;
+    budgetAbortRef.current?.abort();
+    const seq = ++budgetSeqRef.current;
+    const controller = new AbortController();
+    budgetAbortRef.current = controller;
+
     setBudgetLoading(true);
     setBudgetError(null);
     setBudgetResult(null);
@@ -662,32 +826,44 @@ export function useEngineController() {
         targetJointFraction: budgetTargetJoint,
       });
 
-      const freshAudit = await postAudit({
-        revision,
-        geometry,
-        instances,
-        process_profile: processProfile,
-        plan: budgetPlan,
-      });
+      const freshAudit = await postAudit(
+        {
+          revision,
+          geometry,
+          instances,
+          process_profile: processProfile,
+          plan: budgetPlan,
+        },
+        controller.signal,
+      );
+      if (seq !== budgetSeqRef.current) return;
       setBundleDigest(freshAudit.bundle_digest);
       setRevisionDigest(freshAudit.revision_digest);
 
-      const res = await postBudget({
-        revision,
-        geometry,
-        instances,
-        process_profile: processProfile,
-        plan: budgetPlan,
-        audit_digest: freshAudit.bundle_digest,
-        target_joint_fraction: budgetTargetJoint,
-        max_extra_copies: 3,
-        allow_relocation: budgetAllowRelocation,
-      });
+      const res = await postBudget(
+        {
+          revision,
+          geometry,
+          instances,
+          process_profile: processProfile,
+          plan: budgetPlan,
+          audit_digest: freshAudit.bundle_digest,
+          target_joint_fraction: budgetTargetJoint,
+          max_extra_copies: 3,
+          allow_relocation: budgetAllowRelocation,
+        },
+        controller.signal,
+      );
+      if (seq !== budgetSeqRef.current) return;
       setBudgetResult(res);
     } catch (err) {
+      if (seq !== budgetSeqRef.current) return;
+      if (err instanceof Error && err.name === "AbortError") return;
       setBudgetError(err instanceof ApiError ? err.detail : String(err));
     } finally {
-      setBudgetLoading(false);
+      if (seq === budgetSeqRef.current) {
+        setBudgetLoading(false);
+      }
     }
   }, [
     apiOnline,
@@ -703,45 +879,71 @@ export function useEngineController() {
 
   const handleRunReplay = useCallback(async () => {
     if (!apiOnline) return;
+    replayAbortRef.current?.abort();
+    const seq = ++replaySeqRef.current;
+    const controller = new AbortController();
+    replayAbortRef.current = controller;
+
     setReplayLoading(true);
     setReplayError(null);
     try {
-      const res = await postReplay({
-        revision,
-        geometry,
-        instances,
-        plan: buildAuditPlan({ planId: `replay-${revision.design_id}`, coderDriftStress }),
-        traces: [buildDefaultReplayTrace(geometry)],
-      });
+      const res = await postReplay(
+        {
+          revision,
+          geometry,
+          instances,
+          plan: buildAuditPlan({ planId: `replay-${revision.design_id}`, coderDriftStress }),
+          traces: [buildDefaultReplayTrace(geometry)],
+        },
+        controller.signal,
+      );
+      if (seq !== replaySeqRef.current) return;
       setReplayResult(res.results[0] ?? null);
       setActiveReplayStepIndex(res.results[0]?.steps[0]?.step_index ?? null);
     } catch (err) {
+      if (seq !== replaySeqRef.current) return;
+      if (err instanceof Error && err.name === "AbortError") return;
       setReplayError(err instanceof ApiError ? err.detail : String(err));
     } finally {
-      setReplayLoading(false);
+      if (seq === replaySeqRef.current) {
+        setReplayLoading(false);
+      }
     }
   }, [apiOnline, coderDriftStress, geometry, instances, revision]);
 
   const handleRunVisualTest = useCallback(async () => {
     if (!apiOnline || visualConditions.length === 0) return;
+    visualAbortRef.current?.abort();
+    const seq = ++visualSeqRef.current;
+    const controller = new AbortController();
+    visualAbortRef.current = controller;
+
     setVisualLoading(true);
     setVisualError(null);
     try {
-      const res = await postVisualTest({
-        revision,
-        geometry,
-        instances,
-        event_ids: [visualEventId],
-        conditions: [...visualConditions],
-        render_dpi: 300,
-        seed: 42,
-        model_id: visualModelId,
-      });
+      const res = await postVisualTest(
+        {
+          revision,
+          geometry,
+          instances,
+          event_ids: [visualEventId],
+          conditions: [...visualConditions],
+          render_dpi: 300,
+          seed: 42,
+          model_id: visualModelId,
+        },
+        controller.signal,
+      );
+      if (seq !== visualSeqRef.current) return;
       setVisualResult(res);
     } catch (err) {
+      if (seq !== visualSeqRef.current) return;
+      if (err instanceof Error && err.name === "AbortError") return;
       setVisualError(err instanceof ApiError ? err.detail : String(err));
     } finally {
-      setVisualLoading(false);
+      if (seq === visualSeqRef.current) {
+        setVisualLoading(false);
+      }
     }
   }, [apiOnline, geometry, instances, revision, visualConditions, visualEventId, visualModelId]);
 
@@ -808,10 +1010,20 @@ export function useEngineController() {
   }, [geometry.cells, instances]);
 
   useEffect(() => {
+    if (!isSandboxActive) return;
+    const interactiveSelector =
+      'tr[tabindex], g[role="button"], [role="button"], input, textarea, select, button, a';
     const onKeyDown = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement | null;
+      const target = e.target as Element | null;
+      const activeEl = document.activeElement as Element | null;
       const tag = target?.tagName?.toLowerCase();
-      if (tag === "input" || tag === "textarea" || tag === "select" || target?.isContentEditable) {
+      if (
+        tag === "input" ||
+        tag === "textarea" ||
+        tag === "select" ||
+        Boolean((target as HTMLElement | null)?.isContentEditable) ||
+        Boolean((activeEl as HTMLElement | null)?.isContentEditable)
+      ) {
         return;
       }
 
@@ -831,7 +1043,11 @@ export function useEngineController() {
         return;
       }
 
-      if (e.key === "Enter" && tag !== "button" && tag !== "a") {
+      if (e.key === "Enter") {
+        const insideInteractive =
+          Boolean(target?.closest?.(interactiveSelector)) ||
+          Boolean(activeEl?.closest?.(interactiveSelector));
+        if (insideInteractive) return;
         const activeInst =
           instances.find((i) => i.instance_id === selectedInstanceId) ??
           selectedPocketInstances[0];
@@ -844,7 +1060,14 @@ export function useEngineController() {
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [handleConfirmInstance, handleUndoRevision, instances, selectedInstanceId, selectedPocketInstances]);
+  }, [
+    handleConfirmInstance,
+    handleUndoRevision,
+    instances,
+    isSandboxActive,
+    selectedInstanceId,
+    selectedPocketInstances,
+  ]);
 
   return {
     apiOnline,
@@ -882,6 +1105,7 @@ export function useEngineController() {
     coderDriftStress,
     setCoderDriftStress,
     auditLoading,
+    auditError,
     auditBundle,
     selectedCompareCode,
     setSelectedCompareCode,

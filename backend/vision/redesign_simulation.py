@@ -58,6 +58,7 @@ from shared.schemas import (
     ExtractResponse,
     FieldOutcomeState,
     FieldType,
+    GridShape,
     Instance,
     JointScenario,
     LayerOffsetSpec,
@@ -731,14 +732,19 @@ def build_design_simulation_snapshot(
             printable = printable.difference(rz_poly)
         printable_by_cell[cell.cell_id] = printable
 
-        occupied_by_layer: dict[LayerType, list[ShapelyPolygon]] = defaultdict(list)
-        for tpl in text_templates:
+        occupied_all: list[ShapelyPolygon] = []
+        # Allocate VARIABLE_CODER (BATCH, EXPIRY) slots first so every cell can fit both
+        ordered_templates = sorted(
+            text_templates,
+            key=lambda t: 0 if t.layer == LayerType.VARIABLE_CODER else 1,
+        )
+        for tpl in ordered_templates:
             slot = _find_non_overlapping_slot(
                 printable,
                 ko_bounds,
                 tpl.width,
                 tpl.height,
-                occupied_by_layer[tpl.layer],
+                occupied_all,
                 clearance_mm,
             )
             if slot is None:
@@ -748,7 +754,7 @@ def build_design_simulation_snapshot(
                     "after margins/keep-outs (not shrunk)."
                 )
                 continue
-            occupied_by_layer[tpl.layer].append(slot)
+            occupied_all.append(slot)
             sx0, sy0, sx1, sy1 = slot.bounds
             anchors.append(
                 AnchorSite(
@@ -768,6 +774,7 @@ def build_design_simulation_snapshot(
     sim_instances: list[Instance] = []
 
     confirmed_visible_fields: set[FieldType] = set()
+    observed_visible_counts: Counter[FieldType] = Counter()
     for inst in handoff.instances:
         if inst.review_state == ReviewState.REJECTED:
             continue
@@ -775,9 +782,21 @@ def build_design_simulation_snapshot(
             inst.observation_state == ObservationState.VISIBLE
             and inst.raw
             and inst.raw.strip()
-            and inst.review_state in (ReviewState.CONFIRMED, ReviewState.EDITED)
         ):
-            confirmed_visible_fields.add(inst.type)
+            observed_visible_counts[inst.type] += 1
+            if inst.review_state in (ReviewState.CONFIRMED, ReviewState.EDITED):
+                confirmed_visible_fields.add(inst.type)
+
+    # Keep abundant REGISTERED_ARTWORK fields (NAME/STRENGTH) LOCKED at their observed positions
+    # so CP-SAT focuses on scarce/bottleneck fields (BATCH, EXPIRY, low-coverage fields) instead
+    # of flooding every cell.
+    abundant_threshold = max(4, len(scaled_cells) // 2)
+    locked_abundant_fields: set[FieldType] = {
+        ft
+        for ft in (FieldType.NAME, FieldType.STRENGTH)
+        if tpl_assump_by_field[ft].layer == LayerType.REGISTERED_ARTWORK
+        and observed_visible_counts[ft] >= abundant_threshold
+    }
 
     anchors_by_layer_field: dict[
         tuple[LayerType, FieldType], list[tuple[AnchorSite, ShapelyPolygon]]
@@ -831,6 +850,7 @@ def build_design_simulation_snapshot(
             assumptions.allow_relocation_of_existing
             and obs_state == ObservationState.VISIBLE
             and inst.layer != LayerType.PROTECTED_FIXTURE
+            and inst.type not in locked_abundant_fields
         ):
             fitting_anc = next(
                 (
@@ -920,21 +940,44 @@ def build_design_simulation_snapshot(
             )
         )
 
-    # Check every required field has a confirmed value or opted-in placeholder
+    # Check every required field has a confirmed value or opted-in placeholder.
+    # Co-locate all missing synthetic placeholders in a single cell (preferring central cell).
+    missing_placeholder_fields = [
+        ft
+        for ft in FieldType
+        if ft not in confirmed_visible_fields
+        and assumptions.synthetic_placeholders.get(ft.value, "").strip()
+    ]
+    shared_placeholder_cell: str | None = None
+    if missing_placeholder_fields:
+        cell_sets: list[set[str]] = []
+        for ft in missing_placeholder_fields:
+            avail_ft = anchors_by_layer_field.get((tpl_assump_by_field[ft].layer, ft), [])
+            cell_sets.append({anc.cell_id for anc, _ in avail_ft})
+        common_cells = set.intersection(*cell_sets) if cell_sets else set()
+        if common_cells:
+            outline_ctr = _poly_to_shapely(sim_geometry.oriented_outline).centroid
+            shared_placeholder_cell = min(
+                sorted(common_cells),
+                key=lambda cid: cell_poly_map[cid].centroid.distance(outline_ctr),
+            )
+
     for ft in FieldType:
         if ft in confirmed_visible_fields:
             continue
         ph_raw = assumptions.synthetic_placeholders.get(ft.value, "").strip()
         if ph_raw:
             ph = _format_placeholder(ph_raw)
-            # Place synthetic placeholder in first available anchor if field was completely absent
             avail = anchors_by_layer_field.get((tpl_assump_by_field[ft].layer, ft), [])
             if not avail:
                 blockers.append(
                     f"Cannot place synthetic placeholder for {ft.value}: no valid anchor fits."
                 )
                 continue
-            anc0 = avail[0][0]
+            anc0 = next(
+                (anc for anc, _ in avail if anc.cell_id == shared_placeholder_cell),
+                avail[0][0],
+            )
             sim_instances.append(
                 Instance(
                     instance_id=f"sim-placeholder-{ft.value.lower()}",
@@ -1082,6 +1125,7 @@ def build_design_simulation_snapshot(
         "allow_relocation_of_existing": assumptions.allow_relocation_of_existing,
         "measured_vs_assumed": dict(assumptions.measured_vs_assumed),
         "synthetic_placeholders_used": synthetic_placeholders_used,
+        "locked_abundant_fields": sorted(ft.value for ft in locked_abundant_fields),
         "disclaimer": _NON_REGULATORY_DISCLAIMER,
     }
 
@@ -2549,7 +2593,8 @@ def derive_cell_proportional_templates(
     med_w = cell_ws[len(cell_ws) // 2]
     med_h = cell_hs[len(cell_hs) // 2]
     tpl_w = round(max(4.0, min(14.0, med_w - 2.0 * printable_margin_mm - 1.0)), 2)
-    tpl_h = round(max(1.8, min(3.5, (med_h - 2.0 * printable_margin_mm - 1.5) / 3.0)), 2)
+    tpl_h = round(max(1.4, min(3.2, (med_h - 2.0 * printable_margin_mm - 2.0) / 4.0)), 2)
+    coder_h = round(min(2.4, tpl_h), 2)
     return [
         FieldTemplateAssumptions(
             field=FieldType.NAME,
@@ -2566,13 +2611,13 @@ def derive_cell_proportional_templates(
         FieldTemplateAssumptions(
             field=FieldType.BATCH,
             width_mm=tpl_w,
-            height_mm=tpl_h,
+            height_mm=coder_h,
             layer=LayerType.VARIABLE_CODER,
         ),
         FieldTemplateAssumptions(
             field=FieldType.EXPIRY,
             width_mm=tpl_w,
-            height_mm=tpl_h,
+            height_mm=coder_h,
             layer=LayerType.VARIABLE_CODER,
         ),
     ]
@@ -2709,22 +2754,31 @@ def build_provisional_real_photo_simulation(
         elif inst.type in placeholders and not any(
             pi.type == inst.type for pi in provisional_instances
         ):
-            # Keep original unreadable/partial instance so build_design_simulation_snapshot
-            # substitutes the labeled [SYNTHETIC_PLACEHOLDER:<FIELD>-SIM] at its physical spot
-            provisional_instances.append(
-                inst.model_copy(
-                    update={
-                        "polygon": mapped_poly,
-                        "review_state": ReviewState.CONFIRMED,
-                    }
-                )
-            )
+            # Let build_design_simulation_snapshot co-locate all missing placeholders together
+            # inside a single central cell rather than stranding stubs in arbitrary corner cells.
+            continue
+
+    grid_shape: GridShape | None = None
+    if all(c.row is not None and c.col is not None for c in cell_objs):
+        rc_rows = [int(c.row) for c in cell_objs if c.row is not None]
+        rc_cols = [int(c.col) for c in cell_objs if c.col is not None]
+        rc_set = set(zip(rc_rows, rc_cols, strict=True))
+        n_rows = max(rc_rows) + 1
+        n_cols = max(rc_cols) + 1
+        if (
+            min(rc_rows) == 0
+            and min(rc_cols) == 0
+            and len(cell_objs) == n_rows * n_cols
+            and len(rc_set) == len(cell_objs)
+        ):
+            grid_shape = GridShape(rows=n_rows, cols=n_cols)
 
     neighbors = [(s.cell_a, s.cell_b) for s in seam_objs]
     px_geom = StripGeometry(
         geometry_id=f"provisional-px-{strip_id}",
         unit="px",
         oriented_outline=outline_poly,
+        grid_shape=grid_shape,
         cells=cell_objs,
         neighbor_pairs=neighbors,
         seam_polylines=seam_objs,

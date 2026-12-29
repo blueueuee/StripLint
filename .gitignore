@@ -30,6 +30,7 @@ service-account*.json
 # Local scratch & uploads
 tmp/
 uploads/
+.striplint_data/
 *.log
 
 # OS / Editor

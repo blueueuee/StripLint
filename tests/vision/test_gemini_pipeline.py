@@ -1093,7 +1093,7 @@ class TestStage3RouterAndConfigHardening:
         def _crop_handler(call: Any) -> RawExtractionPayload:
             assert call.pass_kind == "targeted_crop"
             assert call.model_id == "gemini-helium"
-            assert call.thinking_level == "medium"
+            assert call.thinking_level == "low"
             assert "BATCH" in call.prompt
             return RawExtractionPayload(
                 instances=[
@@ -1568,6 +1568,27 @@ class TestStage3RouterAndConfigHardening:
         pass1_payload = RawExtractionPayload(
             instances=[
                 RawDetectedInstance(
+                    type="NAME",
+                    raw="Synthamol",
+                    observation_state="visible",
+                    box_2d=[20.0, 50.0, 120.0, 350.0],
+                    view_id="foil-1",
+                ),
+                RawDetectedInstance(
+                    type="STRENGTH",
+                    raw="500 mg",
+                    observation_state="visible",
+                    box_2d=[130.0, 50.0, 190.0, 250.0],
+                    view_id="foil-1",
+                ),
+                RawDetectedInstance(
+                    type="BATCH",
+                    raw="LOT 1234",
+                    observation_state="visible",
+                    box_2d=[450.0, 50.0, 550.0, 300.0],
+                    view_id="foil-1",
+                ),
+                RawDetectedInstance(
                     type="EXPIRY",
                     raw="EXP 10/2027",
                     observation_state="visible",
@@ -1583,7 +1604,7 @@ class TestStage3RouterAndConfigHardening:
                     issue="glare obscures the date",
                 ),
             ],
-            repeat_counts={"EXPIRY": 2},
+            repeat_counts={"NAME": 1, "STRENGTH": 1, "BATCH": 1, "EXPIRY": 2},
             issues=[],
         )
 

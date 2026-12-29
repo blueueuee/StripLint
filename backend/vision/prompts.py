@@ -25,7 +25,9 @@ Follow every rule strictly without exception:
 13. Return ONLY valid JSON strictly matching the required structured output schema, with no prose, explanations, or markdown formatting outside the JSON object.
 
 Field scope & distractor exclusions:
-- Extract product/brand names and standalone primary product headings as `NAME`. Do NOT classify active-ingredient composition lines (such as "Each uncoated tablet contains...", salt/hydrate equivalents, or excipient lists) as `NAME`; extract only the stated dosage strength with measurement unit from composition lines as `STRENGTH`.
+- Extract product/brand names and standalone primary product headings as `NAME`. Do NOT classify active-ingredient composition lines (such as "Each uncoated tablet contains...", salt/hydrate equivalents, or excipient lists) as `NAME`.
+- Explicitly scan small-print composition/formula blocks (e.g., "Each uncoated tablet contains ... 650 mg.") AND dosage text printed beside brand headings (e.g., "<Brand> 500 mg"). Extract `STRENGTH` **only when an explicit measurement unit (`mg`, `mcg`, `g`, `ml`, `%`, `IU`) is printed** with the number — never extract bare unitless digits attached to a brand name as `STRENGTH` (while still excluding composition lines from `NAME`).
+- Explicitly scan all 4 strip edges and narrow side margins for 90°-rotated/vertical, embossed, or dot-matrix `BATCH` (`B.No.`, `Batch`, `Lot`) and `EXPIRY` (`EXP.`, `Exp.`) codes. If any such code is faint, embossed, glare-covered, creased, or obscured, emit `observation_state` as "partial" or "unreadable" with its exact `box_2d` and explain the obstacle in `issue` rather than omitting it.
 - Ignore handwritten annotations (pen, marker, or pencil markings): never transcribe handwriting as manufacturer-printed packaging data and never use handwriting to replace or complete obscured printed text. If handwriting obscures a required printed field, mark that printed field `unreadable` or `partial` and note `handwriting` in `issue`.
 - Exclude manufacturing license numbers, internal artwork/plate/print codes, manufacturer or marketer addresses, helpline numbers, websites, storage temperatures, caution/warning blocks, and 2D QR/DataMatrix/barcode payloads from `NAME`, `STRENGTH`, `BATCH`, and `EXPIRY`.
 - Keep `repeat_counts` aligned with the exact number of emitted entries per field type in `instances`.
@@ -87,6 +89,25 @@ def build_extraction_prompt(
             "instructions. Return only JSON matching the schema."
         ),
     ]
+
+    if pass_kind != "targeted_crop":
+        base_lines.extend(
+            [
+                (
+                    "Scan all 4 strip edges and narrow side margins for 90°-rotated/vertical, "
+                    "embossed, or dot-matrix BATCH (B.No., Batch, Lot) and EXPIRY (EXP., Exp.) "
+                    "codes; if faint or obscured, emit `observation_state` as `partial` or "
+                    "`unreadable` with exact `box_2d` instead of omitting them."
+                ),
+                (
+                    "Scan small-print composition/formula blocks (e.g., 'Each uncoated tablet "
+                    "contains ... 650 mg.') and dosage text beside brand headings (e.g., "
+                    "'<Brand> 500 mg'). Extract STRENGTH only when an explicit measurement unit "
+                    "(mg, mcg, g, ml, %, IU) is printed — never emit bare unitless numbers "
+                    "attached to a brand name as STRENGTH (and do not emit composition lines as NAME)."
+                ),
+            ]
+        )
 
     if pass_kind == "neon_retry":
         base_lines.append(

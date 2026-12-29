@@ -425,3 +425,59 @@ def test_two_point_and_known_dimension_manual_fallbacks() -> None:
         calibrate_from_known_dimension()
     with pytest.raises(CoordinateMappingError):
         calibrate_from_known_dimension(known_width_mm=0.0)
+
+
+def test_ruler_glare_gap_up_to_15mm_and_hud_responsive() -> None:
+    img, gt = _make_synthetic_ruler_scene(px_per_mm=10.0, strip_length_mm=80.0, strip_width_mm=50.0)
+    # Paint a 12 mm (120 px) specular glare gap right across the middle of the tick band
+    cx = img.shape[1] // 2
+    img_gap = img.copy()
+    h = img_gap.shape[0]
+    cv2.rectangle(img_gap, (cx - 60, int(h * 0.56)), (cx + 60, int(h * 0.80)), (252, 252, 252), -1)
+    res = detect_ruler_and_measure_strip(
+        img_gap, front_strip_aspect=gt["strip_length_mm"] / gt["strip_width_mm"]
+    )
+    assert res.status == "calibrated_single_axis"
+    assert res.pixels_per_mm is not None
+    assert res.pixels_per_mm == pytest.approx(gt["px_per_mm"], rel=0.05)
+
+    # HUD stays fixed at 112px height on both full and narrow resized frames
+    ov_full = render_ruler_calibration_overlay(img_gap, res)
+    assert ov_full.shape == (img_gap.shape[0] + 112, img_gap.shape[1], 3)
+    narrow = cv2.resize(img_gap, (480, 320))
+    ov_narrow = render_ruler_calibration_overlay(narrow, res)
+    assert ov_narrow.shape == (320 + 112, 480, 3)
+
+
+def test_ruler_axis_swap_aligns_pocket_measurements_to_front_aspect() -> None:
+    img, gt = _make_synthetic_ruler_scene(
+        px_per_mm=10.0,
+        strip_length_mm=80.0,
+        strip_width_mm=50.0,
+        angle_deg=90.0,
+    )
+    pockets = [
+        PocketProposal(
+            pocket_id="P01",
+            x_front_px=200.0,
+            y_front_px=200.0,
+            u_norm=0.25,
+            v_norm=0.50,
+            rx_norm=0.10,
+            ry_norm=0.14,
+            angle_deg=0.0,
+            confidence=0.92,
+            source="multi_cue_cv",
+        )
+    ]
+    res = detect_ruler_and_measure_strip(
+        img,
+        front_pockets=pockets,
+        front_strip_aspect=gt["strip_length_mm"] / gt["strip_width_mm"],
+    )
+    assert res.status == "calibrated_single_axis"
+    assert len(res.pocket_measurements_mm) == 1
+    pm = res.pocket_measurements_mm[0]
+    # Landscape front strip (80x50): rx_norm=0.10 -> w=16.0mm, ry_norm=0.14 -> h=14.0mm
+    assert pm.width_mm == pytest.approx(16.0, rel=0.12)
+    assert pm.height_mm == pytest.approx(14.0, rel=0.12)

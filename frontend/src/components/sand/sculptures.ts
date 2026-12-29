@@ -338,7 +338,7 @@ function generateStage2SeveredPocket(
   meta: Float32Array,
   rng: () => number,
 ): void {
-  const centerX = -2.05;
+  const centerX = -2.35;
   const centerY = 0.06;
   const centerZ = 0.0;
 
@@ -587,7 +587,7 @@ function generateStage2SeveredPocket(
 
       // u = 0 at tear edge -> 1 at peeling rightward wave tips (slightly denser near body, airy tips)
       const u = Math.pow(rng(), 0.82);
-      const reach = 1.65 + 0.62 * Math.sin(sNorm * Math.PI) + 0.22 * Math.cos(strandIdx * 2.1);
+      const reach = 1.25 + 0.42 * Math.sin(sNorm * Math.PI) + 0.22 * Math.cos(strandIdx * 2.1);
 
       const wavePhase = strandIdx * 0.78;
       const waveY =
@@ -651,7 +651,7 @@ function generateStage3OptimalGrid(
   meta: Float32Array,
   rng: () => number,
 ): void {
-  const centerX = 1.92;
+  const centerX = 2.25;
   const centerY = 0.12;
   const centerZ = 0.0;
 

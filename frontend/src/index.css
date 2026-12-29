@@ -1,27 +1,47 @@
 @import "tailwindcss";
 
 @theme {
-  --color-obsidian: #090A0D;
-  --color-obsidian-well: #0B0C10;
-  --color-panel: #111318;
-  --color-hairline: #232730;
+  --color-obsidian: #070709;
+  --color-obsidian-well: #090A0D;
+  --color-panel: #0F1014;
+  --color-panel-elevated: #14151B;
+  --color-hairline: #1E2028;
   --color-ceramic: #F5F6F7;
-  --color-crimson: #D9383A;
-  --color-crimson-soft: #F28B8D;
+  --color-crimson: #E5484D;
+  --color-crimson-soft: #FF6369;
   --color-silver: #C8CFD8;
-  --color-titanium: #8F98A6;
-  --color-steel: #7D93B2;
-  --color-steel-soft: #A7BCD9;
+  --color-titanium: #949BA8;
+  --color-steel: #7E8492;
+  --color-steel-soft: #A1A7B4;
 
-  --font-display: "Instrument Serif", Georgia, "Times New Roman", serif;
+  --font-display: "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --font-sans: "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  --default-transition-timing-function: var(--ease-out);
+}
+
+:root {
+  --bg: #070709;
+  --surface: #0F1014;
+  --surface-elevated: #14151B;
+  --text: #F5F6F7;
+  --text-muted: #949BA8;
+  --text-dim: #7E8492;
+  --accent: #E5484D;
+  --accent-bright: #FF6369;
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
 }
 
 @layer base {
+  ::selection {
+    background-color: rgba(229, 72, 77, 0.28);
+    color: var(--text);
+  }
+
   html {
-    background-color: #090A0D;
-    color: #F5F6F7;
+    background-color: var(--bg);
+    color: var(--text);
     font-family: var(--font-sans);
     color-scheme: dark;
     overflow-x: clip;
@@ -30,17 +50,22 @@
   body {
     margin: 0;
     min-height: 100vh;
-    background-color: #090A0D;
-    color: #F5F6F7;
+    background-color: var(--bg);
+    color: var(--text);
     font-family: var(--font-sans);
     overflow-x: clip;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
   }
 
+  :focus-visible {
+    outline: 2px solid rgba(245, 246, 247, 0.75);
+    outline-offset: 2px;
+  }
+
   * {
     scrollbar-width: thin;
-    scrollbar-color: #232730 #090A0D;
+    scrollbar-color: #242630 #070709;
   }
 
   *::-webkit-scrollbar {
@@ -49,23 +74,23 @@
   }
 
   *::-webkit-scrollbar-track {
-    background: #090A0D;
+    background: #070709;
   }
 
   *::-webkit-scrollbar-thumb {
-    background-color: #232730;
+    background-color: #242630;
     border-radius: 9999px;
-    border: 2px solid #090A0D;
+    border: 2px solid #070709;
   }
 
   *::-webkit-scrollbar-thumb:hover {
-    background-color: #3A404F;
+    background-color: #363946;
   }
 }
 
 .font-display {
-  font-family: var(--font-display);
-  font-feature-settings: "liga" 1, "kern" 1;
+  font-family: var(--font-sans);
+  letter-spacing: -0.03em;
 }
 
 .font-mono-tech {
@@ -76,18 +101,28 @@
 .surgical-grid {
   pointer-events: none;
   background-image:
-    linear-gradient(to right, rgba(200, 207, 216, 0.045) 1px, transparent 1px),
-    linear-gradient(to bottom, rgba(200, 207, 216, 0.045) 1px, transparent 1px);
-  background-size: 48px 48px;
-  mask-image: radial-gradient(ellipse 78% 72% at 50% 45%, #000 18%, transparent 80%);
-  -webkit-mask-image: radial-gradient(ellipse 78% 72% at 50% 45%, #000 18%, transparent 80%);
+    linear-gradient(to right, rgba(245, 246, 247, 0.03) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(245, 246, 247, 0.03) 1px, transparent 1px);
+  background-size: 56px 56px;
+  mask-image: radial-gradient(ellipse 74% 68% at 50% 42%, #000 12%, transparent 78%);
+  -webkit-mask-image: radial-gradient(ellipse 74% 68% at 50% 42%, #000 12%, transparent 78%);
 }
 
 .studio-grain {
   pointer-events: none;
-  opacity: 0.032;
+  opacity: 0.024;
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180' viewBox='0 0 180 180'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='180' height='180' filter='url(%23n)' opacity='1'/%3E%3C/svg%3E");
   background-repeat: repeat;
+}
+
+@keyframes striplint-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.55;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -102,5 +137,9 @@
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
+  }
+
+  .animate-spin {
+    animation: striplint-pulse 1.4s ease-in-out infinite !important;
   }
 }

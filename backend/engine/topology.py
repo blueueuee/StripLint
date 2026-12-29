@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import random
 from collections import defaultdict, deque
 from dataclasses import dataclass
@@ -309,42 +310,152 @@ def enumerate_connected_events(
     accepted: list[SeparationEventSpec] = []
     rejected: list[RejectedSelection] = []
 
-    def _grow(current: list[int], untried: list[int], excluded: set[int]) -> None:
-        if max_events is not None and len(accepted) >= max_events:
-            return
-        if 0 < len(current) < n:
-            idx_tuple = tuple(sorted(current))
-            out_ids = tuple(graph.cell_ids[i] for i in idx_tuple)
-            ev, reason = _validate_and_build_event(
-                graph, idx_tuple, is_rectangular=(out_ids in rect_sets)
-            )
-            if reason is None and ev is not None:
-                accepted.append(ev)
-            elif reason is not None:
-                rejected.append(RejectedSelection(outgoing_cells=out_ids, reason=reason))
+    if max_events is not None and max_events <= 0:
+        return (accepted, rejected) if return_rejected else accepted
 
-        local_untried = list(untried)
-        local_excluded = set(excluded)
-        while local_untried:
-            if max_events is not None and len(accepted) >= max_events:
-                return
-            u = local_untried.pop()
-            current_set = set(current)
-            untried_set = set(local_untried)
-            new_neighbors = [
-                w
-                for w in graph.adj_indices[u]
-                if w not in current_set and w not in local_excluded and w not in untried_set
-            ]
-            _grow(current + [u], local_untried + new_neighbors, local_excluded)
-            local_excluded.add(u)
+    if max_events is None:
+        def _grow(current: list[int], untried: list[int], excluded: set[int]) -> None:
+            if 0 < len(current) < n:
+                idx_tuple = tuple(sorted(current))
+                out_ids = tuple(graph.cell_ids[i] for i in idx_tuple)
+                ev, reason = _validate_and_build_event(
+                    graph, idx_tuple, is_rectangular=(out_ids in rect_sets)
+                )
+                if reason is None and ev is not None:
+                    accepted.append(ev)
+                elif reason is not None:
+                    rejected.append(RejectedSelection(outgoing_cells=out_ids, reason=reason))
 
-    for start in range(n):
-        if max_events is not None and len(accepted) >= max_events:
-            break
-        initial_excluded = set(range(start))
-        initial_untried = [w for w in graph.adj_indices[start] if w > start]
-        _grow([start], initial_untried, initial_excluded)
+            local_untried = list(untried)
+            local_excluded = set(excluded)
+            while local_untried:
+                u = local_untried.pop()
+                current_set = set(current)
+                untried_set = set(local_untried)
+                new_neighbors = [
+                    w
+                    for w in graph.adj_indices[u]
+                    if w not in current_set and w not in local_excluded and w not in untried_set
+                ]
+                _grow(current + [u], local_untried + new_neighbors, local_excluded)
+                local_excluded.add(u)
+
+        for start in range(n):
+            initial_excluded = set(range(start))
+            initial_untried = [w for w in graph.adj_indices[start] if w > start]
+            _grow([start], initial_untried, initial_excluded)
+    else:
+        # Allocate a fair per-start quota across every start cell (round-robin trimmed to
+        # max_events) so sampled connected events span the whole strip symmetrically.
+        per_start = max(1, math.ceil(max_events / max(1, n)))
+        buckets: list[list[SeparationEventSpec]] = []
+        capped_starts: list[int] = []
+
+        for start in range(n):
+            bucket_acc: list[SeparationEventSpec] = []
+
+            def _grow_capped(
+                current: list[int],
+                untried: list[int],
+                excluded: set[int],
+                _bucket: list[SeparationEventSpec] = bucket_acc,
+            ) -> None:
+                if len(_bucket) >= per_start:
+                    return
+                if 0 < len(current) < n:
+                    idx_tuple = tuple(sorted(current))
+                    out_ids = tuple(graph.cell_ids[i] for i in idx_tuple)
+                    ev, reason = _validate_and_build_event(
+                        graph, idx_tuple, is_rectangular=(out_ids in rect_sets)
+                    )
+                    if reason is None and ev is not None:
+                        _bucket.append(ev)
+                    elif reason is not None:
+                        rejected.append(RejectedSelection(outgoing_cells=out_ids, reason=reason))
+
+                local_untried = list(untried)
+                local_excluded = set(excluded)
+                while local_untried:
+                    if len(_bucket) >= per_start:
+                        return
+                    u = local_untried.pop()
+                    current_set = set(current)
+                    untried_set = set(local_untried)
+                    new_neighbors = [
+                        w
+                        for w in graph.adj_indices[u]
+                        if w not in current_set and w not in local_excluded and w not in untried_set
+                    ]
+                    _grow_capped(current + [u], local_untried + new_neighbors, local_excluded)
+                    local_excluded.add(u)
+
+            initial_excluded = set(range(start))
+            initial_untried = [w for w in graph.adj_indices[start] if w > start]
+            _grow_capped([start], initial_untried, initial_excluded)
+            if bucket_acc:
+                buckets.append(bucket_acc)
+                if len(bucket_acc) >= per_start:
+                    capped_starts.append(start)
+
+        # Round-robin across per-start buckets so no single cell dominates the sample
+        depth = 0
+        while len(accepted) < max_events and any(depth < len(b) for b in buckets):
+            for b in buckets:
+                if depth < len(b) and len(accepted) < max_events:
+                    accepted.append(b[depth])
+            depth += 1
+
+        # Top up from starts that hit per_start when late Redelmeier starts exhaust early,
+        # so callers like route_execution_mode still see the full requested max_events count.
+        if len(accepted) < max_events and capped_starts:
+            seen_out = {e.outgoing_cells for e in accepted}
+            for start in capped_starts:
+                if len(accepted) >= max_events:
+                    break
+
+                def _grow_fill(
+                    current: list[int],
+                    untried: list[int],
+                    excluded: set[int],
+                ) -> None:
+                    if len(accepted) >= max_events:
+                        return
+                    if 0 < len(current) < n:
+                        idx_tuple = tuple(sorted(current))
+                        out_ids = tuple(graph.cell_ids[i] for i in idx_tuple)
+                        if out_ids not in seen_out:
+                            ev, reason = _validate_and_build_event(
+                                graph, idx_tuple, is_rectangular=(out_ids in rect_sets)
+                            )
+                            if reason is None and ev is not None:
+                                seen_out.add(out_ids)
+                                accepted.append(ev)
+                            elif reason is not None:
+                                rejected.append(
+                                    RejectedSelection(outgoing_cells=out_ids, reason=reason)
+                                )
+
+                    local_untried = list(untried)
+                    local_excluded = set(excluded)
+                    while local_untried:
+                        if len(accepted) >= max_events:
+                            return
+                        u = local_untried.pop()
+                        current_set = set(current)
+                        untried_set = set(local_untried)
+                        new_neighbors = [
+                            w
+                            for w in graph.adj_indices[u]
+                            if w not in current_set
+                            and w not in local_excluded
+                            and w not in untried_set
+                        ]
+                        _grow_fill(current + [u], local_untried + new_neighbors, local_excluded)
+                        local_excluded.add(u)
+
+                initial_excluded = set(range(start))
+                initial_untried = [w for w in graph.adj_indices[start] if w > start]
+                _grow_fill([start], initial_untried, initial_excluded)
 
     accepted.sort(key=lambda e: (len(e.outgoing_cells), e.outgoing_cells))
     rejected.sort(key=lambda r: (len(r.outgoing_cells), r.outgoing_cells))
